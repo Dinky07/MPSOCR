@@ -89,9 +89,23 @@ class Collector:
         base = Path(src["path"])
         pattern = src.get("pattern", "*")
         skip = self.imported_dir(src)
-        walker = base.rglob("*") if src.get("recursive", True) else base.glob("*")
+        # 840 (Dino 30 Nov): "exclude": sub-folders of the source (relative, or absolute) that are never looked at;
+        # pruned from the walk, so their files are not even listed
+        excl = [Path(e) if Path(e).is_absolute() else base / e for e in src.get("exclude", [])]
+        if excl and src.get("recursive", True):
+            def walker_fn():
+                for d, dirs, names in os.walk(base):
+                    dp = Path(d)
+                    dirs[:] = [x for x in dirs if dp / x not in excl and not (skip and dp / x == skip)]
+                    for n in names:
+                        yield dp / n
+            walker = walker_fn()
+        else:
+            walker = base.rglob("*") if src.get("recursive", True) else base.glob("*")
         for p in walker:
             if skip and (p.parent == skip or skip in p.parents):
+                continue
+            if excl and any(x == p or x in p.parents for x in excl):
                 continue
             if p.is_file() and p.suffix.lower() in ACCEPT and fnmatch.fnmatch(p.name.lower(), pattern.lower()) \
                     and not p.name.startswith(("~$", ".")):
@@ -230,7 +244,7 @@ class Collector:
         while not _stop:
             flags = self.root / "flags"
             for src in self.sources:
-                key = src["type_folder"]
+                key = src.get("status_key") or src["type_folder"]
                 prev = per_source.get(key, {})
                 info = {"path": src["path"], "state": "ok", "last_scan": prev.get("last_scan"),
                         "moved_total": prev.get("moved_total", 0),
@@ -238,6 +252,12 @@ class Collector:
                 # dashboard switches: flags/collect_off stops all, flags/collect_off_<Type> stops one type
                 if (flags / "collect_off").exists() or (flags / f"collect_off_{key}").exists():
                     info["state"] = "off"
+                    per_source[key] = info
+                    continue
+                # 840: a big source (min_interval_seconds) is scanned at most that often
+                gap = float(src.get("min_interval_seconds", 0))
+                if gap and info["last_scan"] and \
+                        (datetime.now().astimezone() - datetime.fromisoformat(info["last_scan"])).total_seconds() < gap:
                     per_source[key] = info
                     continue
                 try:

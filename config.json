@@ -96,6 +96,19 @@
         "only_newer_than": "2026-11-01",
         "move_after_import": "/mnt/nas-scans/ScanToFile/Chronoscan/Imported/SupplierInvoices",
         "_note": "Dino 18 Nov 2026: MPS supplier invoices are scanned to Chronoscan\\Supplier Docs MPS; once read OK they are moved to its imported\\ folder (needs this folder mounted read-write)"
+      },
+      {
+        "path": "/mnt/nas-scans/ScanToFile/Melyssa",
+        "type_folder": "PurchaseOrders",
+        "status_key": "PurchaseOrders (Melyssa)",
+        "recursive": true,
+        "pattern": "*",
+        "only_newer_than": "2026-10-17",
+        "exclude": [
+          "Other"
+        ],
+        "min_interval_seconds": 300,
+        "_note": "Dino 30 Nov 2026 (840): new files in ScanToFile\\Melyssa copied into the pipeline and left in place; Melyssa\\Other ignored"
       }
     ]
   },
