@@ -30,6 +30,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import training as T  # noqa: E402
 import tc_reader  # noqa: E402
+try:
+    import tc_rules  # noqa: E402  30 Nov: the rules after the reader
+except ImportError:
+    tc_rules = None
 
 FIELDS = ["cert_no", "date", "mill", "mps_po", "ronin_po", "family", "grade"]
 KEY_FIELDS = ("heat_old_site", "line_heat", "line_size_nb", "line_qty")
@@ -171,6 +175,8 @@ def read_cert(cfg, e, s, fewshot_dir):
                               cfg.get("keep_alive", "15m"))
     fam = e["fields"].get("family") if e["fields"].get("family") in FAMS else None
     f, _ = tc_reader.to_fields(tc_reader.merge(pages, e["file"] or "", fam), e["file"] or "", fam)
+    if tc_rules and not (wdir(cfg) / "rules_off").exists():
+        tc_rules.apply(f)                       # 30 Nov: score what the worker publishes
     return f
 
 
@@ -296,6 +302,25 @@ def cmd_status(cfg, t, quiet=False):
     return st
 
 
+def rules_check(cfg, job):
+    """30 Nov: the rules after the reader (tc_rules.py) scored on every checked cert. Worse on any field -> they are
+    switched off (training/tc/rules_off, which the worker and read_cert check); better again -> switched back on."""
+    if not tc_rules:
+        return
+    try:
+        rep = tc_rules.score(str(cfg["root"]), log=job.log)
+        T.write_json(wdir(cfg) / "reports" / f"tc-rules-postread-{datetime.now():%Y%m%d-%H%M%S}.json", rep)
+        off = wdir(cfg) / "rules_off"
+        if rep["verdict"] != "PASS":
+            off.write_text(f"training {datetime.now():%Y-%m-%d %H:%M}: {rep['verdict']} worse {rep['worse_fields']} breaks {rep['breaks_on_kept']}\n")
+            job.log("  the rules after the reader are switched OFF (training/tc/rules_off)")
+        elif off.exists() and off.read_text().startswith("training "):
+            off.rename(off.with_name(f"rules_off.cleared-{datetime.now():%Y%m%d-%H%M%S}"))
+            job.log("  the rules after the reader are switched back on")
+    except Exception as ex:
+        job.log(f"  rules check failed: {type(ex).__name__}: {ex}")
+
+
 def cmd_quick(cfg, t, force=False):
     job = T.Job(cfg, "tc-quick")
     rid = f"tc-quick-{datetime.now():%Y%m%d-%H%M%S}"
@@ -304,6 +329,7 @@ def cmd_quick(cfg, t, force=False):
         tests = test_certs(t, allc)
         job.log(f"{len(allc)} certificates read; {sum(1 for e in allc if labelled(e))} labelled "
                 f"({sum(1 for e in allc if e['checked'])} checked, {sum(1 for e in allc if e['gold_heats'])} with old-site heats); {len(tests)} test certs scored")
+        rules_check(cfg, job)
         if len(tests) < int(t["tc_quick_min_scored"]) and not force:
             return job.finish("skipped", f"needs at least {t['tc_quick_min_scored']} test certificates (has {len(tests)})")
         cur = settings(cfg)

@@ -71,6 +71,10 @@ try:
 except ImportError:
     tc_orders = None
 try:
+    import tc_rules                       # test certificates: rules after the reader + the standard (30 Nov)
+except ImportError:
+    tc_rules = None
+try:
     import ws_reader                      # workshop sheets: CAD text layer on the CPU, scans with the vision model
 except ImportError:                       # pragma: no cover
     ws_reader = None
@@ -901,6 +905,11 @@ class Worker:
                 tc_orders.apply(fields, flags, str(work), digest[:32], int(c["max_pages"]))
             except Exception as e:
                 log.warning("tc_orders on %s: %s", src.name, e)
+        if tc_rules and not (self.root / "training" / "tc" / "rules_off").exists():
+            try:                                 # 30 Nov (Dino): sizes, lengths, units, totals + the standard
+                tc_rules.apply(fields, flags)
+            except Exception as e:
+                log.warning("tc_rules on %s: %s", src.name, e)
         extra = {"tc_model": c["model"], "tc_pages": pages, "models_loaded_before": loaded_before}
         return fields, flags, extra
 
