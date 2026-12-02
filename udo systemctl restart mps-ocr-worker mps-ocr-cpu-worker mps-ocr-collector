@@ -1,0 +1,13 @@
+[0;4m [0m[0;4m [0m[0;4mUNIT                      [0m[0;4m [0m[0;4mLOAD  [0m[0;4m [0m[0;4mACTIVE[0m[0;4m [0m[0;4mSUB    [0m[0;4m [0m[0;4mDESCRIPTION                                                                                          [0m
+  mps-ocr-collector.service  loaded active running MPS OCR NAS collector (read-only NAS scan folders -> pipeline in/ queue)
+  mps-ocr-cpu-worker.service loaded active running MPS OCR pipeline CPU lane (delivery notes + the CPU pass of supplier invoices, beside the GPU worker)
+  mps-ocr-dashboard.service  loaded active running MPS OCR pipeline dashboard (http://mps-frigate:8090)
+[0;4m [0m[0;4m [0m[0;4mmps-ocr-worker.service    [0m[0;4m [0m[0;4mloaded[0m[0;4m [0m[0;4mactive[0m[0;4m [0m[0;4mrunning[0m[0;4m [0m[0;4mMPS OCR pipeline worker (drop folders -> Qwen3-VL -> out folders)                                    [0m
+  mps-ocr-training.timer     loaded active waiting MPS OCR weekly training queue (Saturdays 17:00)
+
+[0;38;5;245mLegend: LOAD   → Reflects whether the unit definition was properly loaded.[0m
+[0;38;5;245m        ACTIVE → The high-level unit activation state, i.e. generalization of SUB.[0m
+[0;38;5;245m        SUB    → The low-level unit activation state, values depend on unit type.[0m
+
+[0;1;39m5 loaded units listed.[0m [0;38;5;245mPass --all to see loaded but inactive units, too.[0m
+[0;38;5;245mTo show all installed unit files use 'systemctl list-unit-files'.[0m
