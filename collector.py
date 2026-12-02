@@ -156,6 +156,12 @@ class Collector:
             while dst.exists():
                 dst = dst_dir / f"{p.stem}_{n}{p.suffix}"
                 n += 1
+            if src.get("source_folder"):
+                # 2 Dec (4665-CWC): the folder the scan came from, for the sidecar and the SharePoint SourceFolder column
+                # (blank on every scanned customer order). Written before the PDF lands so the worker always sees it.
+                note = dst_dir / "_meta" / (dst.name + ".json")
+                note.parent.mkdir(parents=True, exist_ok=True)
+                note.write_text(json.dumps({"source_folder": src["source_folder"]}), encoding="utf-8")
             tmp = dst.with_name(dst.name + ".part")          # worker ignores .part files
             shutil.copyfile(p, tmp)
             os.replace(tmp, dst)

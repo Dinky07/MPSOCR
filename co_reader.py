@@ -534,6 +534,12 @@ def split_orders(barcodes, texts, c):
             else:
                 flags.append("several_jobs: " + ", ".join(jobs))
                 jobs = jobs[:1]
+        elif len(jobs) == 1 and len(set(printed)) == 1 and printed[0] != jobs[0] and JOB_RX.match(printed[0]) \
+                and printed[0][-1] == jobs[0][-1] and int(printed[0][:-1]) == int(jobs[0][:-1]) + 1:
+            # 4665-CWC (2 Dec): only the strip of the previous label (33621E) scanned, the sticker's own barcode under
+            # "MPS JOB NUMBER 33622E" was cut off: the printed number, one above the barcode, is the sticker's
+            flags.append(f"stray_job_barcode: {jobs[0]} (strip of the previous label, printed {printed[0]})")
+            jobs, how = printed[:1], "printed"
         if not jobs and printed:
             jobs, how = printed[:1], "printed"
         if jobs and (not groups or groups[-1][0] != jobs[0]):
@@ -625,6 +631,13 @@ def _orders(groups, texts, lk, c, scan_day, name):
             if job[-1] == "E" and lk.max_job and n > lk.max_job + 300:
                 flags.append("job_out_of_range")
             jf = lk.jobfile.get(job)
+            nxt = next_label_job(job, job_from, f, jf, lk)
+            if nxt:
+                flags.append(f"stray_job_barcode: {job} (strip of the previous label; Job File has order "
+                             f"{f['order_number']} on {nxt})")
+                job, job_from = nxt, "barcode_next+jobfile"
+                f["job_number"], f["job_number_from"] = job, job_from
+                jf = lk.jobfile.get(job)
         # Job File cross-check (order no., value incl. VAT, FILE HANDED)
         if jf:
             jfo = (jf.get("OrderNumber") or "").strip().splitlines()[0].strip() if (jf.get("OrderNumber") or "").strip() else ""
@@ -693,6 +706,21 @@ def _orders(groups, texts, lk, c, scan_day, name):
                        "job": job, "pages": [i + 1 for i in pages], "fields": f, "flags": flags,
                        "lines_ok": ok, "needs_gpu": not ok, "hold": hold_reason(flags), "name": name})
     return orders
+
+
+def next_label_job(job, job_from, f, jf, lk):
+    """4665-CWC (2 Dec): the one barcode read was the strip of the previous label on the roll (n-1), the sticker's
+    own barcode (n) cut off. When the scan's order number is typed in Job File on exactly job n+1, and not on the job
+    read, that is the sticker's job (as with barcode pairs, the sticker's own number is the higher one). -> job or None"""
+    on = f.get("order_number")
+    if job_from != "barcode" or not on or not re.fullmatch(r"\d{4,5}[A-E]", job or ""):
+        return None
+    jfo = ((jf or {}).get("OrderNumber") or "").strip()
+    jfo = jfo.splitlines()[0].strip() if jfo else ""
+    if jfo and any(same_order(x, jfo) for x in f.get("order_candidates") or [on]):
+        return None                                    # the job read has this order: nothing to fix
+    nxt = f"{int(job[:-1]) + 1}{job[-1]}"
+    return nxt if lk.jobfile_by_order.get(norm(on), []) == [nxt] else None
 
 
 HOLD = ("not_a_customer_order", "no_job", "several_jobs", "job_mismatch", "job_unconfirmed", "vat_missing", "vat_unknown", "job_out_of_range")
@@ -819,7 +847,8 @@ def apply_gpu(order, ans, lk, c):
         f["total_excl"], excl, ok = s, s, True
         v = round(s * c["vat_rate"], 2)
         f["total_vat"] = v if v in printed else None
-        f["total_incl"] = round(s + v, 2) if round(s + v, 2) in printed else None
+        # 4665-CWC (2 Dec): the VAT is printed and is 15% of the lines: incl. is their sum, even when OCR missed it
+        f["total_incl"] = round(s + v, 2) if round(s + v, 2) in printed or f["total_vat"] is not None else None
         flags[:] = [x for x in flags if x != "totals_not_found"] + ["totals_from_lines"]
     gx = num(ans.get("total_excl"))
     if not ok and items and gx is not None and abs(s - gx) <= 1.0 and f.get("total_excl") and \
@@ -846,7 +875,11 @@ def apply_gpu(order, ans, lk, c):
         flags[:] = [x for x in flags if x != "totals_not_found"] + ["totals_from_jobfile_value"]
     if f.get("total_excl") and (f.get("total_incl") in (None, 0) or (f.get("total_incl") == f["total_excl"] and not f.get("total_vat"))):
         v = round(f["total_excl"] * rate, 2)              # 763: incl. missing, or the model copied excl. into incl.
-        if round(f["total_excl"] + v, 2) in printed or "totals_from_jobfile_value" in flags:
+        gi = num(ans.get("total_incl"))
+        if round(f["total_excl"] + v, 2) in printed or "totals_from_jobfile_value" in flags or \
+                (f.get("total_vat") is not None and abs(f["total_vat"] - v) <= 0.01) or \
+                (gi is not None and abs(gi - round(f["total_excl"] + v, 2)) <= 0.01):
+            # 4665-CWC: also when the printed VAT is 15% of excl., or the model read the incl. that adds up
             f["total_vat"], f["total_incl"] = v, round(f["total_excl"] + v, 2)
     go = str(ans.get("order_number") or "").strip()
     if go and (own_quote_ref(go) or near_job(go, [order.get("job")])):
@@ -898,6 +931,7 @@ REVIEW_TEXT = {
     "mps_quote_as_order": "MPS's own quotation accepted as the order: its Document No is not the order number",
     "totals_from_jobfile_value": "Total taken from the lines, which add up to the Job File value",
     "gpu_lines_were_incl_vat": "Line totals were incl. VAT: worked back to excl.",
+    "stray_job_barcode": "A stray job barcode on the page (e.g. the previous label's strip) was ignored: the sticker's own job was used",
 }
 SETTLED = ("single_vat", "po_history", "manual")
 
