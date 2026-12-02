@@ -512,14 +512,24 @@ def cpu_lines(texts, total_excl):
 
 
 # --------------------------------------------------------------------------- the reader
-def split_orders(barcodes, texts, c):
+def split_orders(barcodes, texts, c, stickers=None):
     """[(job or None, [page indexes], job_from, flags)]: a page with a job barcode not equal to the current job
-    starts an order. Two job barcodes on a page: the printed MPS JOB NUMBER decides."""
+    starts an order. Two job barcodes on a page: the printed MPS JOB NUMBER decides. stickers (from ocr): where the
+    "MPS JOB NUMBER" label was found, only the job barcodes below it count, else the number printed under it."""
     groups = []
     for i, codes in enumerate(barcodes):
         jobs = sorted({norm(x) for x in codes if JOB_RX.match(norm(x))}, key=lambda j: (int(j[:-1]), j))      # 763: by number
         printed = [norm(x) for x in re.findall(r"MPS\s*JOB\s*NUMBER\s*[\r\n ]*(\d{4,5}\s?[A-E])\b", texts[i], re.I)]
         flags, how = [], "barcode"
+        st = (stickers or [])[i] if i < len(stickers or []) else None
+        if st and st.get("labels"):
+            # Dino 2 Dec: a barcode above the label is the previous sticker's on the roll (33621E on 33622E's sticker)
+            if st.get("above"):
+                flags.append("barcode_above_label_ignored: " + ", ".join(st["above"]))
+            jobs = sorted(set(st.get("below") or []), key=lambda j: (int(j[:-1]), j))
+            printed = list(dict.fromkeys((st.get("printed") or []) + printed))
+            if not jobs and printed:
+                flags.append("job_from_printed_number")
         if len(jobs) > 1:
             pick = [j for j in jobs if j in printed]
             nums = [(int(j[:-1]), j[-1]) for j in jobs]
@@ -546,7 +556,7 @@ def split_orders(barcodes, texts, c):
     return groups
 
 
-def analyse(texts, barcodes, lk, cfg=None, name=""):
+def analyse(texts, barcodes, lk, cfg=None, name="", stickers=None):
     """OCR output of one scanned file -> [order dict]. No GPU here: 'needs_gpu' says when the lines must be read
     by the vision model."""
     c = dict(DEFAULTS, **(cfg or {}))
@@ -555,7 +565,7 @@ def analyse(texts, barcodes, lk, cfg=None, name=""):
     m = re.match(r"DOC(\d\d)(\d\d)(\d\d)", name or "")
     scan_day = f"20{m.group(3)}-{m.group(2)}-{m.group(1)}" if m else None
     groups = []
-    for job, pages, job_from, gflags in split_orders(barcodes, texts, c):
+    for job, pages, job_from, gflags in split_orders(barcodes, texts, c, stickers):
         # one job can carry several customer POs in one file (Harmony: 269942/269943/269956-MOB on 33344E):
         # a page whose strongly labelled PO number differs from the current one starts a new order
         cur = None
@@ -707,19 +717,114 @@ def hold_reason(flags):
 
 # --------------------------------------------------------------------------- OCR (box) and the vision model
 def ocr(pdf, c, log=None):
-    """ocrmypdf + zbarimg with dn_reader's helpers -> (upright pdf, texts, barcodes, tmpdir)."""
+    """ocrmypdf + zbarimg with dn_reader's helpers -> (upright pdf, texts, barcodes, tmpdir, stickers).
+    stickers: per page, where the job barcodes sit against the "MPS JOB NUMBER" label (sticker_layout)."""
     import dn_reader as d
     tmp = Path(tempfile.mkdtemp(prefix="co-"))
     up = tmp / "upright.pdf"
     d.make_upright(pdf, up, {"ocr": c["ocr"], "ocr_jobs": c["ocr_jobs"]}, log)
     n = d.page_count(up)
     texts = d.page_texts(up, n)
+    codes, stickers = [], []
     with tempfile.TemporaryDirectory() as td:
-        codes = d.page_barcodes(up, n, int(c["barcode_dpi"]), td)
         for i in range(n):
-            if not any(JOB_RX.match(norm(x)) for x in codes[i]):
-                codes[i] += [x for x in d.barcode_retry(up, i + 1, 300, td) if x not in codes[i]]
-    return up, texts, codes, tmp
+            words = page_words(up, i + 1)
+            labels = job_labels(words)
+            boxes = barcode_boxes(up, i + 1, int(c["barcode_dpi"]), td)
+            st = sticker_layout(labels, boxes, words)
+            missing = not st["below"] if labels else not any(JOB_RX.match(norm(b[0])) for b in boxes)
+            if missing:
+                # the sticker's own barcode not read (or no job barcode at all): once more at 300 dpi
+                more = barcode_boxes(up, i + 1, 300, td)
+                boxes += [b for b in more if b[0] not in [x[0] for x in boxes]]
+                st = sticker_layout(labels, boxes, words)
+            codes.append([b[0] for b in boxes])
+            stickers.append(st)
+    return up, texts, codes, tmp, stickers
+
+
+def page_words(pdf, page):
+    """[(x0, y0, x1, y1, word)] in PDF points from the top left, from the text layer (pdftotext -bbox)."""
+    r = subprocess.run(["pdftotext", "-bbox", "-f", str(page), "-l", str(page), str(pdf), "-"],
+                       capture_output=True, text=True, timeout=60)
+    out = []
+    for m in re.finditer(r'<word xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)">([^<]*)</word>', r.stdout):
+        out.append((float(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4)), m.group(5)))
+    return out
+
+
+def barcode_boxes(pdf, page, dpi, td):
+    """[(data, x0, y0, x1, y1)] in PDF points from the top left: zbarimg --xml on the page image."""
+    td = Path(td)
+    for old in td.glob("bx*"):
+        old.unlink(missing_ok=True)
+    subprocess.run(["pdftoppm", "-r", str(dpi), "-gray", "-f", str(page), "-l", str(page), str(pdf), str(td / "bx")],
+                   capture_output=True, timeout=120)
+    out = []
+    for img in sorted(td.glob("bx*.pgm")):
+        r = subprocess.run(["zbarimg", "-q", "--xml", str(img)], capture_output=True, text=True, timeout=60)
+        out += parse_zbar_xml(r.stdout, dpi)
+        img.unlink(missing_ok=True)
+    return out
+
+
+def parse_zbar_xml(xml, dpi):
+    """zbarimg --xml -> [(data, x0, y0, x1, y1)] in points (pixels x 72 / dpi)."""
+    out, k = [], 72.0 / dpi
+    for m in re.finditer(r"<symbol\b[^>]*>\s*<polygon points='([^']*)'\s*/>.*?<data><!\[CDATA\[(.*?)\]\]></data>", xml, re.S):
+        pts = [tuple(int(v) for v in p.split(",")) for p in m.group(1).split()]
+        if not pts:
+            continue
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        out.append((m.group(2).strip(), min(xs) * k, min(ys) * k, max(xs) * k, max(ys) * k))
+    return out
+
+
+def job_labels(words):
+    """The "MPS JOB NUMBER" labels on a page: [(x0, y0, x1, y1)] (Tesseract may split or glue the words)."""
+    labels = []
+    for i, w in enumerate(words):
+        if not norm(w[4]).startswith("MPS"):
+            continue
+        run, txt = [w], norm(w[4])
+        for x in words[i + 1: i + 4]:
+            if len(txt) >= 12 or abs(x[1] - w[1]) > max(4, (w[3] - w[1]) / 2):
+                break
+            run.append(x)
+            txt += norm(x[4])
+        if txt.startswith("MPSJOBNUMBER"):
+            labels.append((min(r[0] for r in run), min(r[1] for r in run), max(r[2] for r in run), max(r[3] for r in run)))
+    return labels
+
+
+def sticker_layout(labels, boxes, words):
+    """Dino 2 Dec (4665-CWC): the stickers print on a roll, and the previous label's barcode can land on the top of the
+    next sticker. Only a job barcode BELOW "MPS JOB NUMBER" is the sticker's own; one above it is ignored. The number
+    printed under the label is kept for when no barcode below it is read.
+    -> {"labels": n, "below": [job barcodes], "above": [ignored job barcodes], "printed": [jobs printed under a label]}"""
+    st = {"labels": len(labels), "below": [], "above": [], "printed": []}
+    if not labels:
+        return st
+    for data, x0, y0, x1, y1 in boxes:
+        if not JOB_RX.match(norm(data)):
+            continue
+        cy = (y0 + y1) / 2
+        near = [l for l in labels if x1 >= l[0] - (l[2] - l[0]) and x0 <= l[2] + (l[2] - l[0])]      # the label's column
+        below = [l for l in near if cy > l[3] and cy - l[3] <= 250]
+        (st["below"] if below else st["above"]).append(norm(data))
+    for l in labels:
+        h = l[3] - l[1]
+        under = sorted((w for w in words if w[1] >= l[3] - h / 2 and w[1] <= l[3] + 4 * h + 20
+                        and w[2] >= l[0] - 30 and w[0] <= l[2] + 30), key=lambda w: (round(w[1]), w[0]))
+        joined = [norm(w[4]) for w in under]
+        cands = joined + [a + b for a, b in zip(joined, joined[1:])]           # "33622 E" read as two words
+        job = next((j for j in cands if JOB_RX.match(j)), None)
+        if job:
+            st["printed"].append(job)
+    st["below"] = list(dict.fromkeys(st["below"]))
+    st["above"] = [j for j in dict.fromkeys(st["above"]) if j not in st["below"]]
+    st["printed"] = list(dict.fromkeys(st["printed"]))
+    return st
 
 
 GPU_PROMPT = """You are reading a customer's purchase order sent to Mining Pressure Systems (MPS). MPS is the supplier, not the customer: ignore MPS's own address and VAT number (4320123039).
@@ -819,7 +924,8 @@ def apply_gpu(order, ans, lk, c):
         f["total_excl"], excl, ok = s, s, True
         v = round(s * c["vat_rate"], 2)
         f["total_vat"] = v if v in printed else None
-        f["total_incl"] = round(s + v, 2) if round(s + v, 2) in printed else None
+        # 4665-CWC (2 Dec): the VAT is printed and is 15% of the lines: incl. is their sum, even when OCR missed it
+        f["total_incl"] = round(s + v, 2) if round(s + v, 2) in printed or f["total_vat"] is not None else None
         flags[:] = [x for x in flags if x != "totals_not_found"] + ["totals_from_lines"]
     gx = num(ans.get("total_excl"))
     if not ok and items and gx is not None and abs(s - gx) <= 1.0 and f.get("total_excl") and \
@@ -846,7 +952,11 @@ def apply_gpu(order, ans, lk, c):
         flags[:] = [x for x in flags if x != "totals_not_found"] + ["totals_from_jobfile_value"]
     if f.get("total_excl") and (f.get("total_incl") in (None, 0) or (f.get("total_incl") == f["total_excl"] and not f.get("total_vat"))):
         v = round(f["total_excl"] * rate, 2)              # 763: incl. missing, or the model copied excl. into incl.
-        if round(f["total_excl"] + v, 2) in printed or "totals_from_jobfile_value" in flags:
+        gi = num(ans.get("total_incl"))
+        if round(f["total_excl"] + v, 2) in printed or "totals_from_jobfile_value" in flags or \
+                (f.get("total_vat") is not None and abs(f["total_vat"] - v) <= 0.01) or \
+                (gi is not None and abs(gi - round(f["total_excl"] + v, 2)) <= 0.01):
+            # 4665-CWC: also when the printed VAT is 15% of excl., or the model read the incl. that adds up
             f["total_vat"], f["total_incl"] = v, round(f["total_excl"] + v, 2)
     go = str(ans.get("order_number") or "").strip()
     if go and (own_quote_ref(go) or near_job(go, [order.get("job")])):
@@ -898,6 +1008,8 @@ REVIEW_TEXT = {
     "mps_quote_as_order": "MPS's own quotation accepted as the order: its Document No is not the order number",
     "totals_from_jobfile_value": "Total taken from the lines, which add up to the Job File value",
     "gpu_lines_were_incl_vat": "Line totals were incl. VAT: worked back to excl.",
+    "barcode_above_label_ignored": "Barcode above MPS JOB NUMBER ignored (the previous sticker's on the roll)",
+    "job_from_printed_number": "No barcode under MPS JOB NUMBER: job from the number printed under it",
 }
 SETTLED = ("single_vat", "po_history", "manual")
 

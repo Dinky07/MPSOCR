@@ -1929,16 +1929,17 @@ class Worker:
             if note.get("co_ocr") and up_note.is_file():
                 shutil.copy2(up_note, up)
                 texts, codes = note["co_ocr"]["texts"], note["co_ocr"]["barcodes"]
+                stickers = note["co_ocr"].get("stickers")          # 2 Dec: older notes have none (all barcodes count)
             else:
-                u, texts, codes, otmp = co_reader.ocr(work, c, log)
+                u, texts, codes, otmp, stickers = co_reader.ocr(work, c, log)
                 shutil.move(str(u), up)
                 shutil.rmtree(otmp, ignore_errors=True)
-            orders = co_reader.analyse(texts, codes, self.co_lk, c, name=name)
+            orders = co_reader.analyse(texts, codes, self.co_lk, c, name=name, stickers=stickers)
             if any(o["needs_gpu"] for o in orders):
                 if self.lane == "cpu" or not gpu_ok:
                     note_p.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(up, up_note)
-                    atomic_write_json(note_p, {"co_ocr": {"texts": texts, "barcodes": codes}, "at": now_iso(),
+                    atomic_write_json(note_p, {"co_ocr": {"texts": texts, "barcodes": codes, "stickers": stickers}, "at": now_iso(),
                                                "reasons": ["lines do not add up on the CPU"]})
                     raise GpuUnavailable("customer order lines need the vision model")
                 for o in orders:

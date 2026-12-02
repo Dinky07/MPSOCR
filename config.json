@@ -42,6 +42,7 @@
       {
         "path": "/mnt/nas-scans/ScanToFile/Chronoscan/MPS Orders",
         "type_folder": "CustomerOrders",
+        "source_folder": "ScanToFile\\Chronoscan\\MPS Orders",
         "recursive": false,
         "pattern": "*.pdf",
         "only_newer_than": "2026-10-09",
