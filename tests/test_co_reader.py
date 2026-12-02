@@ -1,6 +1,8 @@
-"""co_reader rules on OCR output only (no OCR, no GPU): the 4665-CWC order of 30 Nov 2026, whose sticker's own barcode
-was cut off so only the previous label's strip (33621E) was read, and whose total incl. was left blank."""
+"""co_reader rules on OCR output (no GPU): the 4665-CWC order of 30 Nov 2026. The stickers print on a roll and 33621E's
+barcode landed above "MPS JOB NUMBER" on 33622E's sticker (only barcodes below the label count, Dino 2 Dec); its
+total incl. was left blank."""
 import csv
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -58,41 +60,103 @@ class Base(unittest.TestCase):
     def tearDown(self):
         self.td.cleanup()
 
-    def read(self, printed="", barcode="33621E"):
+    def read(self, printed="", barcode="33621E", stickers=None):
         texts = [PAGE.format(printed=printed), PAGE2]
-        return co.analyse(texts, [[barcode], []], self.lk, name="DOC301126.pdf")
+        if stickers is None:          # the real scan: 33621E above the label, the sticker's own barcode not read
+            stickers = [{"labels": 1, "below": [], "above": ["33621E"], "printed": ["33622E"]}, {"labels": 0}]
+        return co.analyse(texts, [[barcode], []], self.lk, name="DOC301126.pdf", stickers=stickers)
 
 
-class JobFromStrip(Base):
-    def test_printed_number_beats_previous_labels_strip(self):
-        [o] = self.read(printed="MPS JOB NUMBER\n33622E")
+# zbarimg --xml (0.23.93) for a sticker with the previous label's 33621E above "MPS JOB NUMBER" and its own 33622E below
+ZBAR_XML = """<barcodes xmlns='http://zbar.sourceforge.net/2008/barcode'><source href='bc-1.pgm'><index num='0'>
+<symbol type='CODE-128' quality='52' orientation='UP'><polygon points='+1047,+640 +834,+641 +1047,+690 +834,+691'/><data><![CDATA[33622E]]></data></symbol>
+<symbol type='CODE-128' quality='52' orientation='UP'><polygon points='+1047,+452 +834,+453 +1047,+502 +834,+503'/><data><![CDATA[33621E]]></data></symbol>
+</index></source></barcodes>"""
+WORDS = [(400.0, 258.4, 426.0, 269.5, "MPS"), (429.3, 258.4, 452.7, 269.5, "JOB"), (456.0, 258.4, 508.0, 269.5, "NUMBER"),
+         (395.0, 275.0, 484.6, 299.0, "33622E"), (60.0, 130.0, 300.0, 142.0, "PURCHASE")]
+
+
+class StickerLayout(unittest.TestCase):
+    def test_zbar_xml_to_points(self):
+        boxes = co.parse_zbar_xml(ZBAR_XML, 150)
+        self.assertEqual([b[0] for b in boxes], ["33622E", "33621E"])
+        self.assertAlmostEqual(boxes[1][2], 452 * 72 / 150)
+
+    def test_barcode_above_label_ignored(self):
+        st = co.sticker_layout(co.job_labels(WORDS), co.parse_zbar_xml(ZBAR_XML, 150), WORDS)
+        self.assertEqual(st, {"labels": 1, "below": ["33622E"], "above": ["33621E"], "printed": ["33622E"]})
+
+    def test_only_the_strip_read(self):
+        boxes = [b for b in co.parse_zbar_xml(ZBAR_XML, 150) if b[0] == "33621E"]
+        st = co.sticker_layout(co.job_labels(WORDS), boxes, WORDS)
+        self.assertEqual((st["below"], st["above"], st["printed"]), ([], ["33621E"], ["33622E"]))
+
+    def test_label_words_split_and_number_in_two(self):
+        words = [(400.0, 258.4, 452.0, 269.5, "MPSJOB"), (456.0, 258.4, 508.0, 269.5, "NUMBER"),
+                 (395.0, 275.0, 470.0, 299.0, "33622"), (472.0, 275.0, 484.6, 299.0, "E")]
+        st = co.sticker_layout(co.job_labels(words), [], words)
+        self.assertEqual((st["labels"], st["printed"]), (1, ["33622E"]))
+
+    def test_no_label_on_the_page(self):
+        st = co.sticker_layout([], co.parse_zbar_xml(ZBAR_XML, 150), WORDS[4:])
+        self.assertEqual(st["labels"], 0)
+
+
+class JobFromSticker(Base):
+    def test_strip_above_ignored_printed_number_used(self):
+        [o] = self.read()
         self.assertEqual(o["job"], "33622E")
         self.assertEqual(o["fields"]["job_number_from"], "printed")
-        self.assertEqual(o["hold"], "vat_unknown")      # OCR read 4020268674; the vision model reads the VAT next
-        self.assertTrue(any(x.startswith("stray_job_barcode: 33621E") for x in o["flags"]))
-        self.assertEqual(o["fields"]["order_number_from"], "scan_confirmed_by_jobfile")
-
-    def test_job_file_order_on_the_next_job(self):
-        [o] = self.read()          # the printed number not read by OCR
-        self.assertEqual(o["job"], "33622E")
-        self.assertEqual(o["fields"]["job_number"], "33622E")
-        self.assertEqual(o["fields"]["job_number_from"], "barcode_next+jobfile")
-        self.assertEqual(o["hold"], "vat_unknown")      # OCR read 4020268674; the vision model reads the VAT next
+        self.assertIn("barcode_above_label_ignored: 33621E", o["flags"])
+        self.assertIn("job_from_printed_number", o["flags"])
         self.assertFalse(any(x.startswith("job_mismatch") for x in o["flags"]))
         self.assertEqual(o["fields"]["order_number_from"], "scan_confirmed_by_jobfile")
-        o["lines_ok"] = True
-        co.finish(o, self.lk)
-        self.assertEqual(o["fields"]["file_customer"], "COVALENT WATER COMPANY")
+        self.assertEqual(o["hold"], "vat_unknown")      # OCR read 4020268674; the vision model reads the VAT next
 
-    def test_order_on_a_job_further_away_still_held(self):
-        [o] = self.read(barcode="33620E")      # Job File has 4665-CWC on 33622E: two away, not the next label
-        self.assertEqual(o["job"], "33620E")
+    def test_own_barcode_below_wins(self):
+        [o] = self.read(barcode="33621E", stickers=[{"labels": 1, "below": ["33622E"], "above": ["33621E"], "printed": []}, {}])
+        self.assertEqual((o["job"], o["fields"]["job_number_from"]), ("33622E", "barcode"))
+        self.assertNotIn("job_from_printed_number", o["flags"])
+
+    def test_no_label_found_all_barcodes_count_as_before(self):
+        [o] = self.read(stickers=[{"labels": 0}, {"labels": 0}])
+        self.assertEqual(o["job"], "33621E")
         self.assertEqual(o["hold"], "job_mismatch")
 
-    def test_printed_number_not_next_is_ignored(self):
-        [o] = self.read(printed="MPS JOB NUMBER\n33640E")
-        self.assertEqual(o["fields"]["job_number_from"], "barcode_next+jobfile")
-        self.assertEqual(o["job"], "33622E")
+    def test_old_cpu_note_without_stickers(self):
+        texts = [PAGE.format(printed=""), PAGE2]
+        [o] = co.analyse(texts, [["33621E"], []], self.lk, name="DOC301126.pdf")
+        self.assertEqual(o["job"], "33621E")
+
+
+@unittest.skipUnless(shutil.which("zbarimg") and shutil.which("pdftoppm") and shutil.which("pdftotext"), "zbar / poppler not installed")
+class StickerPdf(unittest.TestCase):
+    """The whole path on a generated PDF: page image -> zbarimg --xml, text layer -> label, the same coordinates."""
+    def make(self, path, own):
+        try:
+            from reportlab.pdfgen import canvas
+            from reportlab.graphics.barcode import code128
+        except ImportError:
+            self.skipTest("reportlab not installed")
+        c = canvas.Canvas(str(path), pagesize=(595, 842))
+        code128.Code128("33621E", barHeight=25, barWidth=1.2).drawOn(c, 380, 600)
+        c.setFont("Helvetica", 12)
+        c.drawString(400, 575, "MPS JOB NUMBER")
+        c.setFont("Helvetica", 26)
+        c.drawString(395, 545, "33622E")
+        if own:
+            code128.Code128("33622E", barHeight=25, barWidth=1.2).drawOn(c, 380, 510)
+        c.save()
+
+    def test_pdf(self):
+        with tempfile.TemporaryDirectory() as td:
+            for own, want in ((True, ["33622E"]), (False, [])):
+                pdf = Path(td) / f"s{own}.pdf"
+                self.make(pdf, own)
+                with tempfile.TemporaryDirectory() as t2:
+                    words = co.page_words(pdf, 1)
+                    st = co.sticker_layout(co.job_labels(words), co.barcode_boxes(pdf, 1, 150, t2), words)
+                self.assertEqual((st["below"], st["above"], st["printed"]), (want, ["33621E"], ["33622E"]))
 
 
 class TotalIncl(Base):
