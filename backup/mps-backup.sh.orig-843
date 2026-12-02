@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Hourly backup of the pipeline's hot data to the DS1821+ (rsync over the backup share), with a consistent copy of
+# state.db. Writes <pipeline>/backup_status.json for the dashboard and mails on failure. Config: /etc/mps-backup.conf
+#   TARGET=/mnt/nas-backup/mps-frigate      MAILTO=dino@miningpressure.co.za
+set -uo pipefail
+exec 9>/run/lock/mps-backup.lock; flock -n 9 || { echo "$(date -Is) another backup is running" >> /var/log/mps-backup.log; exit 0; }
+CONF=/etc/mps-backup.conf; [ -f "$CONF" ] && . "$CONF"
+TARGET=${TARGET:-/mnt/nas-backup/mps-frigate}; MAILTO=${MAILTO:-}
+ROOT=/srv/ocr; PIPE=$ROOT/scans/pipeline; STATUS=$PIPE/backup_status.json; LOG=/var/log/mps-backup.log
+T0=$(date +%s); NOW=$(date -Is)
+fail() { echo "$NOW FAIL: $*" >> "$LOG"; python3 - "$NOW" "$*" <<'PY'
+import json,sys; json.dump({"at":sys.argv[1],"result":"failed","message":sys.argv[2][:200]},open("/srv/ocr/scans/pipeline/backup_status.json","w"))
+PY
+  [ -n "$MAILTO" ] && printf 'Subject: [mps-frigate] backup FAILED\n\n%s\n%s\n' "$NOW" "$*" | sendmail "$MAILTO"; exit 1; }
+# rsync exit 24 = files vanished while copying (the PC sync moves synced documents out of out/): not a failure
+rs() { rsync "$@" >>"$LOG" 2>&1; local rc=$?; [ "$rc" -eq 0 ] || [ "$rc" -eq 24 ]; }
+mountpoint -q "$(dirname "$TARGET")" || fail "backup share $(dirname "$TARGET") is not mounted"
+mkdir -p "$TARGET/pipeline" "$TARGET/scans-pipeline" "$TARGET/etc" "$TARGET/training-data" "$TARGET/models" || fail "cannot write to $TARGET"
+# 1. a consistent copy of the state database (WAL mode: never copy the raw file while the worker runs)
+# (VACUUM INTO writes a consistent copy from a read transaction; capped at 2 minutes so a lock can never hang a run)
+timeout 120 python3 - "$ROOT/pipeline/state.db" "$TARGET/pipeline/state.db" >>"$LOG" 2>&1 <<'PY' || fail "sqlite backup of state.db (rc=$?)"
+import sqlite3, sys, os
+src, dst = sys.argv[1], sys.argv[2]
+tmp = "/tmp/state.db.backup"
+if os.path.exists(tmp): os.remove(tmp)
+s = sqlite3.connect(src, timeout=60)
+s.execute("VACUUM INTO ?", (tmp,))
+s.close()
+os.replace(tmp, dst) if os.path.dirname(dst) == "/tmp" else (__import__("shutil").copy2(tmp, dst), os.remove(tmp))
+PY
+# 2. code + config + worked examples (secrets included: the share is the backup, access-controlled on the NAS)
+rs -a --delete --exclude 'state.db*' --exclude '__pycache__' "$ROOT/pipeline/" "$TARGET/pipeline/" || fail "rsync pipeline"
+# 3. the queues, results, job lists, training (not the originals in done/ older than 90 days: ABB has them)
+rs -a --delete --exclude 'in/**' --exclude 'work/**' --exclude '_src/live/**' "$PIPE/" "$TARGET/scans-pipeline/" || fail "rsync scans/pipeline"
+# 4. JT / PO labelled data and the LoRA adapters
+rs -a --delete "$ROOT/scans/training/" "$TARGET/training-data/jt-training/" || fail "rsync jt training"
+rs -a --delete "$ROOT/scans/review/" "$TARGET/training-data/jt-review/" || fail "rsync jt review"
+rs -a --delete "$ROOT/scans/output/" "$TARGET/training-data/jt-output/" || fail "rsync jt output"
+rs -a --delete --exclude '__pycache__' --exclude 'in/**' --exclude 'out_v2*/**' "$ROOT/scans/po_train/" "$TARGET/training-data/po_train/" || fail "rsync po_train"
+rs -a --delete "$ROOT/models/jt-lora-"* "$TARGET/models/" || true
+rs -a --delete "$ROOT/datasets/" "$TARGET/datasets/" || fail "rsync datasets"
+# 5. the box's configuration
+for f in /etc/fstab /etc/samba/smb.conf /etc/mdadm/mdadm.conf /etc/mps-backup.conf /etc/msmtprc /etc/smartd.conf "$ROOT/docker-compose.yml"; do [ -f "$f" ] && cp -p "$f" "$TARGET/etc/" 2>/dev/null; done
+cp -p /etc/systemd/system/mps-*.service /etc/systemd/system/mps-*.timer "$TARGET/etc/" 2>/dev/null; cat /etc/sudoers.d/* > "$TARGET/etc/sudoers.d-all" 2>/dev/null
+# (the git remote itself lives on the NAS at /mnt/nas-backup/git/mps-ocr.git; the box's bare copy is the second remote)
+SECS=$(( $(date +%s) - T0 )); SIZE=$(du -sm "$TARGET" 2>/dev/null | cut -f1)
+python3 - "$NOW" "$SECS" "$SIZE" "$TARGET" <<'PY'
+import json,sys; json.dump({"at":sys.argv[1],"result":"ok","seconds":int(sys.argv[2]),"size_mb":int(sys.argv[3]),"target":sys.argv[4],"message":""},open("/srv/ocr/scans/pipeline/backup_status.json","w"))
+PY
+chown dinoc:dinoc "$STATUS" 2>/dev/null; echo "$NOW ok ${SECS}s ${SIZE}MB" >> "$LOG"

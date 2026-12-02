@@ -1,0 +1,10 @@
+[Unit]
+Description=MPS pipeline backup to the DS1821+ (nightly full)
+OnFailure=mps-alert@%n.service
+After=network-online.target remote-fs.target
+[Service]
+Type=oneshot
+ExecStart=/srv/ocr/pipeline/backup/mps-backup.sh --full
+TimeoutStartSec=7h
+Nice=10
+IOSchedulingClass=idle
