@@ -1,0 +1,5 @@
+[Unit]
+Description=MPS dashboard: cancel a scheduled restart or shutdown of mps-frigate (Dino 4 Dec 2026)
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/shutdown -c "Restart / shutdown cancelled from the MPS OCR dashboard"

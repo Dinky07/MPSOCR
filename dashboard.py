@@ -590,6 +590,22 @@ def updates_state():
     return st
 
 
+def host_state():
+    """874 (Dino 4 Dec 2026): uptime and any restart / shutdown already scheduled (from the dashboard or a shell)."""
+    st = {"scheduled": None}
+    try:
+        st["up_seconds"] = int(float(open("/proc/uptime").read().split()[0]))
+    except (OSError, ValueError):
+        st["up_seconds"] = None
+    try:
+        kv = dict(l.split("=", 1) for l in open("/run/systemd/shutdown/scheduled").read().split() if "=" in l)
+        when = datetime.fromtimestamp(int(kv.get("USEC", "0")) / 1e6).astimezone()
+        st["scheduled"] = {"mode": kv.get("MODE"), "at": when.isoformat(timespec="seconds")}
+    except (OSError, ValueError):
+        pass
+    return st
+
+
 def status(cfg):
     root = Path(cfg["root"])
     flags = root / "flags"
@@ -691,6 +707,7 @@ def status(cfg):
         "storage": cached("storage", 60, storage_state, cfg),
         "queue": cached("queue", 20, queue_state, cfg),
         "updates": cached("updates", 600, updates_state),               # 873
+        "host": host_state(),                                            # 874
     }
 
 
@@ -2234,6 +2251,18 @@ def _do_action(cfg, body):
             p.unlink(missing_ok=True)
         return {"ok": True}
 
+    if a == "host":                                       # 874 (Dino 4 Dec): restart / shut down the box, or cancel that
+        op = body.get("op")
+        need = {"reboot": "RESTART", "poweroff": "SHUT DOWN", "cancel": None}
+        if op not in need or (need[op] and str(body.get("confirm") or "").strip().upper() != need[op]):
+            raise ValueError("not confirmed")
+        rc, out, err = run(["sudo", "-n", "/usr/bin/systemctl", "start", f"mps-host-{op}"], 30)
+        if rc != 0:
+            raise RuntimeError(err or f"mps-host-{op} failed")
+        with open(root / "reports" / "host_actions.log", "a", encoding="utf-8") as fh:
+            fh.write(f"{datetime.now().isoformat(timespec='seconds')} {op} from the dashboard\n")
+        return {"ok": True}
+
     if a == "service":
         name, op = body.get("name"), body.get("op")
         if name not in cfg.get("dashboard", {}).get("services", []) or op not in ("start", "stop", "restart"):
@@ -2748,6 +2777,22 @@ function updCard(u){   // 873 (Dino 4 Dec): available updates, reboot due, NVIDI
     ${lu?`<div class="small muted" style="margin-top:4px">Last upgrade ${esc(String(lu.at||"").slice(0,16))} · ${lu.count} package(s)${lu.auto?" (automatic)":" (by hand)"}</div>`:""}
     <div class="small muted">NVIDIA driver updates: ${u.nvidia_manual?"by hand only":"<b>automatic</b>"}</div>
     ${pk.length?`<details style="margin-top:6px"><summary class="small">Packages</summary>${pk.slice(0,60).map(p=>`<div class="small"${p.security?' style="color:var(--warn)"':""}>${esc(p.name)} <span class="muted">${esc(p.old)} → ${esc(p.new)}</span></div>`).join("")}${pk.length>60?`<div class="small muted">… and ${pk.length-60} more</div>`:""}</details>`:""}</div>`}
+function hostCard(h,u){   // 874 (Dino 4 Dec): restart / shut down mps-frigate from here
+  if(!h)return "";const s=h.scheduled,need=u&&(u.reboot||u.nvidia_mismatch);
+  const at=s?new Date(s.at).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}):"";
+  return `<div class="card"><h2><span class="dot ${s?"warn":need?"warn":"ok"}"></span>Host</h2>
+    <div class="big">${s?(s.mode=="poweroff"?"shutting down":"restarting")+" at "+esc(at):"up "+esc(h.up_seconds!=null?dur(h.up_seconds):"?")}</div>
+    <div class="small muted">${s?"Scheduled - cancel below to keep it running":need?"A restart is due (see Updates)":"No restart pending"}</div>
+    <div class="row">${s?`<button onclick="act({action:'host',op:'cancel'},'Cancelled')">Cancel</button>`
+      :`<button onclick="hostAsk('reboot')">Restart host</button><button class="danger" onclick="hostAsk('poweroff')">Shut down host</button>`}</div>
+    <div class="small muted" style="margin-top:4px">Runs in 1 minute. After a restart, start the runner by hand (sudo systemctl start mps-runner).</div></div>`}
+function hostAsk(op){
+  const word=op=="reboot"?"RESTART":"SHUT DOWN";
+  const msg=op=="reboot"?"Restart mps-frigate in 1 minute?\n\nThe document being read now is read again after the restart; the dashboard is back in about 2 minutes.\n\nType RESTART to confirm."
+    :"Shut mps-frigate down in 1 minute?\n\nNothing is read, collected or backed up until someone presses its power button.\n\nType SHUT DOWN to confirm.";
+  const v=prompt(msg,"");if(v==null)return;
+  if(v.trim().toUpperCase()!=word){toast("Not confirmed - nothing done");return}
+  act({action:"host",op,confirm:v},op=="reboot"?"Restart in 1 minute":"Shutdown in 1 minute")}
 function render(d){
   last=d;$("#upd").textContent=d.host+" · updated "+new Date(d.now).toLocaleTimeString();
   const svc=n=>d.services.find(s=>s.name==n);
@@ -2812,7 +2857,7 @@ function render(d){
     ${al.map(a=>`<div class="small" style="margin-top:6px"><b>${esc(a.unit)}</b> failed ${esc(a.at)} <button class="btn small" style="float:right" onclick="act({action:'clear_alert',flag:'${esc(a.flag)}'},'alert cleared')">Clear</button>
       <pre style="white-space:pre-wrap;margin:4px 0 0;font-size:12px;color:var(--bad)">${esc(a.text)}</pre></div>`).join("")}</div>`:"";
   $("#health").innerHTML=ax+svcCard("Worker",svc("mps-ocr-worker"),wx,d.worker_paused&&svc("mps-ocr-worker")?.active=="active")
-    +queueCard(d.queue,d)+svcCard("NAS collector",svc("mps-ocr-collector"),cx)+ox+gx+sx+disk+updCard(d.updates);
+    +queueCard(d.queue,d)+svcCard("NAS collector",svc("mps-ocr-collector"),cx)+ox+gx+sx+disk+updCard(d.updates)+hostCard(d.host,d.updates);
   const via=t=>{const v=t.via_today||{},c=v.cpu||0,g=(v.gpu_after_cpu||0)+(v.builtin||0)+(v.command||0);
     return t.cpu_first?`<div class="small muted">CPU-first · today ${c} CPU, ${g} GPU</div>`:""};
   $("#types").innerHTML=d.types.map(t=>`<tr><td><b>${esc(t.label)}</b>${via(t)}</td>
