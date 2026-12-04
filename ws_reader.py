@@ -17,7 +17,7 @@ How a page is read:
     python3 ws_reader.py SHEET.pdf [--ollama http://localhost:11434] [--model qwen2.5vl:7b] [--cpu-only] [--classify]
 Standard library + poppler (pdftoppm, pdftotext); tesseract for looks_like_ws on scans.
 """
-import argparse, base64, glob, json, os, re, subprocess, sys, tempfile
+import argparse, base64, glob, json, os, re, subprocess, sys, tempfile, urllib.error
 import model_call                      # every Ollama request goes through here
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -398,6 +398,14 @@ def parse_answer(raw):
     return json.loads(m.group(0) if m else raw)
 
 
+def _http_text(e):
+    try:
+        b = e.read().decode("utf-8", "replace")
+        return str(json.loads(b).get("error") or b)[:200]
+    except Exception:
+        return str(getattr(e, "reason", e))[:200]
+
+
 def read_model(path, ollama_url, model, fewshot_dir, px=1600, timeout=1200, keep_alive="15m", page=1, hint=None):
     with tempfile.TemporaryDirectory() as tmp:
         p = str(path)
@@ -408,12 +416,28 @@ def read_model(path, ollama_url, model, fewshot_dir, px=1600, timeout=1200, keep
         else:
             png = p
         prompt = PROMPT + (f"\n\nThe PDF's own text layer for this page (exact, use it for the printed values):\n{hint[:4000]}" if hint else "")
+        last = {"role": "user", "content": prompt, "images": [base64.b64encode(open(png, "rb").read()).decode()]}
         body = {"model": model, "stream": False, "format": "json", "keep_alive": keep_alive,
                 "options": {"temperature": 0, "num_ctx": NUM_CTX, "num_predict": NUM_PREDICT},
-                "messages": fewshot_msgs(fewshot_dir) + [{"role": "user", "content": prompt,
-                                                          "images": [base64.b64encode(open(png, "rb").read()).decode()]}]}
-        raw = model_call.chat_content(ollama_url, body, timeout)
-    return parse_answer(raw)
+                "messages": fewshot_msgs(fewshot_dir) + [last]}
+        retried = None
+        try:
+            raw = model_call.chat_content(ollama_url, body, timeout)
+        except urllib.error.HTTPError as e:
+            # 886: Ollama answers HTTP 500 "token repeat limit reached" when the model loops on a page shown with the
+            # worked examples; like the worker's other readers (332) the page is read once more without them
+            if e.code < 500 or len(body["messages"]) == 1:
+                raise
+            retried = _http_text(e)
+            body["messages"] = [last]
+            try:
+                raw = model_call.chat_content(ollama_url, body, timeout)
+            except urllib.error.HTTPError as e2:
+                raise RuntimeError(f"Ollama HTTP {e2.code}: {_http_text(e2)} (with and without the worked examples)") from None
+    d = parse_answer(raw)
+    if retried and isinstance(d, dict):
+        d["_no_examples"] = retried
+    return d
 
 
 def read(path, ollama_url=None, model="qwen2.5vl:7b", fewshot_dir=None, px=1600, timeout=1200, keep_alive="15m",
@@ -508,6 +532,8 @@ def to_fields(d, source_name="", jobs_dir=None):
     flags, chk = [], []
     if d.get("_cut_off"):
         flags.append("answer_cut_off")
+    if d.get("_no_examples"):
+        chk.append(f"read without the worked examples (with them: {d['_no_examples']}): check the values")
     f = {"form": "workshop_sheet", "layout": d.get("layout"), "doc_label": "Workshop sheet"}
     f["date_as_written"] = _clean(d.get("date_as_written"))
     f["date"] = parse_date(d.get("date_iso")) or parse_date(d.get("date_as_written"))
