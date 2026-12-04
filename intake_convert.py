@@ -181,9 +181,28 @@ def handle(path, folder, root, log=None):
         month = datetime.now().strftime("%Y-%m")
         keep_dir = (root / "deleted" / folder) if mail else (root / "done" / folder / month / "converted")
         keep_dir.mkdir(parents=True, exist_ok=True)
-        queued = [_publish(f, path.parent, f.name) for f in files]
+        # 882: the note the collector wrote for the source (_meta/<name>.json: source folder ...) goes with each result
+        meta_dir = path.parent / "_meta"
+        src_meta = meta_dir / (path.name + ".json")
+        base = {}
+        if src_meta.is_file():
+            try:
+                base = json.loads(src_meta.read_text(encoding="utf-8-sig"))
+            except Exception:
+                base = {}
+        queued = []
+        for f in files:
+            dst = _unique(path.parent, f.name)
+            note = {**{k: v for k, v in base.items() if k != "original_name"}, "original_name": dst.name, "converted_from": path.name}
+            meta_dir.mkdir(exist_ok=True)
+            tmp = meta_dir / (dst.name + ".json.tmp")
+            tmp.write_text(json.dumps(note, indent=1, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, meta_dir / (dst.name + ".json"))
+            queued.append(_publish(f, path.parent, dst.name))
         kept = _unique(keep_dir, path.name)
         shutil.move(str(claimed), str(kept))
+        if src_meta.is_file():
+            shutil.move(str(src_meta), str(_unique(keep_dir, kept.name + ".meta.json")))
         rec = {"at": datetime.now().astimezone().isoformat(timespec="seconds"), "type": folder, "source": path.name,
                "kind": "email" if mail else "office", "queued": [q.name for q in queued], "left_out": left,
                "source_kept": str(kept.relative_to(root))}
