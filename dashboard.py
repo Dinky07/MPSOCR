@@ -539,6 +539,57 @@ def _synced_today(d, today):
     return n
 
 
+def updates_state():
+    """873 (Dino 4 Dec 2026): what apt has waiting, whether a reboot is due, and whether the NVIDIA kernel module still
+    matches the installed driver (4 Dec: an automatic update left 580.178 loaded under 580.196 - nvidia-smi failed)."""
+    st = {"ok": True}
+    rc, out, err = run(["apt", "list", "--upgradable"], 60)
+    pk = []
+    for line in out.splitlines():
+        m = re.match(r"^([^/\s]+)/(\S+)\s+(\S+)\s+\S+\s+\[upgradable from: ([^\]]+)\]", line.strip())
+        if m:
+            pk.append({"name": m.group(1), "suite": m.group(2), "new": m.group(3), "old": m.group(4),
+                       "security": "-security" in m.group(2), "nvidia": "nvidia" in m.group(1)})
+    st["packages"] = pk
+    st["count"], st["security"], st["nvidia"] = len(pk), sum(p["security"] for p in pk), sum(p["nvidia"] for p in pk)
+    if rc != 0 and not pk:
+        st["ok"], st["error"] = False, (err or out or "apt list failed").strip()[:150]
+    st["reboot"] = os.path.exists("/var/run/reboot-required")
+    try:
+        st["reboot_pkgs"] = sorted(set(open("/var/run/reboot-required.pkgs").read().split()))[:20]
+    except OSError:
+        st["reboot_pkgs"] = []
+    loaded = installed = None
+    try:
+        m = re.search(r"Kernel Module\s+([\d.]+)", open("/proc/driver/nvidia/version").read())
+        loaded = m and m.group(1)
+    except OSError:
+        pass
+    rc2, ver, _ = run(["/usr/sbin/modinfo", "-F", "version", "nvidia"], 10)
+    installed = ver.strip() or None
+    st["nvidia_loaded"], st["nvidia_installed"] = loaded, installed
+    st["nvidia_mismatch"] = bool(loaded and installed and loaded != installed)
+    rc3, bl, _ = run(["apt-config", "dump", "Unattended-Upgrade::Package-Blacklist"], 10)
+    st["nvidia_manual"] = "nvidia" in bl
+    for k, p in (("last_check", "/var/lib/apt/periodic/update-success-stamp"), ("last_auto", "/var/lib/apt/periodic/upgrade-stamp")):
+        try:
+            st[k] = datetime.fromtimestamp(os.path.getmtime(p)).astimezone().isoformat(timespec="minutes")
+        except OSError:
+            st[k] = None
+    try:                                                   # the last apt run that upgraded something
+        blocks = open("/var/log/apt/history.log", encoding="utf-8", errors="replace").read().strip().split("\n\n")
+        for b in reversed(blocks):
+            up = re.search(r"^Upgrade: (.*)$", b, re.M)
+            if up:
+                d = re.search(r"^Start-Date: (.*)$", b, re.M)
+                st["last_upgrade"] = {"at": d.group(1).strip() if d else None, "count": up.group(1).count("),") + 1,
+                                      "auto": "unattended-upgrade" in b}
+                break
+    except OSError:
+        pass
+    return st
+
+
 def status(cfg):
     root = Path(cfg["root"])
     flags = root / "flags"
@@ -639,6 +690,7 @@ def status(cfg):
         "disk": {"free_gb": round(du.free / 2**30, 1), "total_gb": round(du.total / 2**30, 1)},
         "storage": cached("storage", 60, storage_state, cfg),
         "queue": cached("queue", 20, queue_state, cfg),
+        "updates": cached("updates", 600, updates_state),               # 873
     }
 
 
@@ -2682,6 +2734,20 @@ function queueCard(q,d){                       // Dino 6 Nov: what the worker an
   if(up.length)h+=`<details style="margin-top:8px"><summary class="small"><b>Next 24 h</b> <span class="muted">${up.length} scheduled · next ${esc(up[0].at.slice(11))} ${esc((up[0].what||up[0].unit).slice(0,40))}</span></summary>
     ${up.map(u=>`<div class="small" style="margin-top:3px" title="${esc(u.unit)}"><b>${esc(u.at.slice(11))}</b> <span class="muted">in ${dur(u.in_s)}</span> · ${esc((u.what||u.unit).slice(0,110))}</div>`).join("")}</details>`;
   return h+`</div>`}
+function updCard(u){   // 873 (Dino 4 Dec): available updates, reboot due, NVIDIA driver loaded vs installed
+  if(!u)return "";
+  const cls=u.nvidia_mismatch?"bad":(!u.ok||u.security||u.reboot)?"warn":"ok";
+  const lu=u.last_upgrade;
+  const pk=(u.packages||[]).slice().sort((a,b)=>(b.security-a.security)||(b.nvidia-a.nvidia)||a.name.localeCompare(b.name));
+  return `<div class="card"><h2><span class="dot ${cls}"></span>Updates</h2>
+    <div class="big">${!u.ok?"apt not readable":u.count?u.count+" available":"up to date"}</div>
+    <div class="small muted">${u.security?`<b style="color:var(--warn)">${u.security} security</b> · `:""}${u.nvidia?u.nvidia+" NVIDIA (by hand) · ":""}checked ${esc(String(u.last_check||"?").replace("T"," ").slice(0,16))}</div>
+    ${u.error?`<div class="err">${esc(u.error)}</div>`:""}
+    ${u.nvidia_mismatch?`<div class="small" style="margin-top:6px;color:var(--bad);font-weight:600">NVIDIA driver ${esc(u.nvidia_loaded)} running, ${esc(u.nvidia_installed)} installed: reboot after hours (do not restart the Ollama container before then)</div>`:""}
+    ${u.reboot?`<div class="small" style="margin-top:6px;color:var(--warn)">Reboot needed${(u.reboot_pkgs||[]).length?" for "+esc(u.reboot_pkgs.join(", ")):""}</div>`:""}
+    ${lu?`<div class="small muted" style="margin-top:4px">Last upgrade ${esc(String(lu.at||"").slice(0,16))} · ${lu.count} package(s)${lu.auto?" (automatic)":" (by hand)"}</div>`:""}
+    <div class="small muted">NVIDIA driver updates: ${u.nvidia_manual?"by hand only":"<b>automatic</b>"}</div>
+    ${pk.length?`<details style="margin-top:6px"><summary class="small">Packages</summary>${pk.slice(0,60).map(p=>`<div class="small"${p.security?' style="color:var(--warn)"':""}>${esc(p.name)} <span class="muted">${esc(p.old)} → ${esc(p.new)}</span></div>`).join("")}${pk.length>60?`<div class="small muted">… and ${pk.length-60} more</div>`:""}</details>`:""}</div>`}
 function render(d){
   last=d;$("#upd").textContent=d.host+" · updated "+new Date(d.now).toLocaleTimeString();
   const svc=n=>d.services.find(s=>s.name==n);
@@ -2716,8 +2782,8 @@ function render(d){
     gx=`<div class="card"><h2><span class="dot ${gl.some(x=>+x.util>0)?"ok":""}"></span>GPU · CPU</h2>`+gl.map((x,i)=>{const pct=Math.round(100*x.mem_used/x.mem_total);
       return `<div class="sec"${i?' style="margin-top:8px"':""}>${esc(String(x.name).replace("NVIDIA GeForce ",""))}</div><div class="big">${x.util}% · ${x.temp}°C</div>
     <div class="small muted">${(x.mem_used/1024).toFixed(1)} / ${(x.mem_total/1024).toFixed(0)} GB${isNaN(+x.power)?"":" · "+Math.round(+x.power)+" W"}</div><div class="bar"><i style="width:${pct}%"></i></div>
-    ${x.procs.length?x.procs.map(p=>`<div class="small" title="${esc(p.cmd)}" style="margin-top:4px"><b>${esc(what(p))}</b> · ${p.mem_mb} MB</div>`).join(""):`<div class="small muted" style="margin-top:4px">Nothing running on this card</div>`}`}).join("")
-      +(up.up&&!gl.some(x=>x.procs.some(p=>(p.cmd||"").includes("/app/server.py")))?`<div class="small muted" style="margin-top:4px">Upright check is up on ${esc(up.device||"?")} (no card memory in use)</div>`:"")
+    ${(x.procs||[]).length?x.procs.map(p=>`<div class="small" title="${esc(p.cmd)}" style="margin-top:4px"><b>${esc(what(p))}</b> · ${p.mem_mb} MB</div>`).join(""):`<div class="small muted" style="margin-top:4px">Nothing running on this card</div>`}`}).join("")
+      +(up.up&&!gl.some(x=>(x.procs||[]).some(p=>(p.cmd||"").includes("/app/server.py")))?`<div class="small muted" style="margin-top:4px">Upright check is up on ${esc(up.device||"?")} (no card memory in use)</div>`:"")
       +(up.up===false?`<div class="small muted" style="margin-top:4px">Upright check: not running</div>`:"")+cpx+`</div>`}
   const sy=d.sync||{},every=d.sync_every_minutes||15;const stale=sy.age==null||sy.age>every*120+120;
   const scls=!d.sync_all_on||sy.result=="paused"?"warn":stale?"bad":(sy.result=="ok"||sy.result=="idle")?"ok":"warn";
@@ -2746,7 +2812,7 @@ function render(d){
     ${al.map(a=>`<div class="small" style="margin-top:6px"><b>${esc(a.unit)}</b> failed ${esc(a.at)} <button class="btn small" style="float:right" onclick="act({action:'clear_alert',flag:'${esc(a.flag)}'},'alert cleared')">Clear</button>
       <pre style="white-space:pre-wrap;margin:4px 0 0;font-size:12px;color:var(--bad)">${esc(a.text)}</pre></div>`).join("")}</div>`:"";
   $("#health").innerHTML=ax+svcCard("Worker",svc("mps-ocr-worker"),wx,d.worker_paused&&svc("mps-ocr-worker")?.active=="active")
-    +queueCard(d.queue,d)+svcCard("NAS collector",svc("mps-ocr-collector"),cx)+ox+gx+sx+disk;
+    +queueCard(d.queue,d)+svcCard("NAS collector",svc("mps-ocr-collector"),cx)+ox+gx+sx+disk+updCard(d.updates);
   const via=t=>{const v=t.via_today||{},c=v.cpu||0,g=(v.gpu_after_cpu||0)+(v.builtin||0)+(v.command||0);
     return t.cpu_first?`<div class="small muted">CPU-first · today ${c} CPU, ${g} GPU</div>`:""};
   $("#types").innerHTML=d.types.map(t=>`<tr><td><b>${esc(t.label)}</b>${via(t)}</td>

@@ -1,0 +1,12 @@
+// MPS (Dino, 4 Dec 2026): the NVIDIA driver is updated by hand only. An automatic update at 06:48 on 4 Dec put the
+// 580.196 libraries on top of the running 580.178 kernel module; nvidia-smi stopped (and a restarted Ollama container
+// would have too) until a reboot. To update: sudo apt upgrade, then reboot the same evening.
+// Entries are matched from the start of the package name (Python regex).
+Unattended-Upgrade::Package-Blacklist {
+    "nvidia-";
+    "libnvidia-";
+    "xserver-xorg-video-nvidia-";
+    "linux-modules-nvidia-";
+    "linux-objects-nvidia-";
+    "linux-signatures-nvidia-";
+};
