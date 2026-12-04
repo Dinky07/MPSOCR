@@ -1,0 +1,12 @@
+[Unit]
+Description=MPS dashboard: install all waiting updates including the NVIDIA driver (reboot after) (Dino 4 Dec 2026)
+OnFailure=mps-alert@%n.service
+[Service]
+Type=oneshot
+Environment=DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1
+TimeoutStartSec=60min
+StandardOutput=append:/var/log/mps-host-update.log
+StandardError=append:/var/log/mps-host-update.log
+ExecStartPre=/bin/bash -c 'echo "=== $$(date -Is) update-all from the MPS OCR dashboard"'
+ExecStart=/usr/bin/apt-get -o DPkg::Lock::Timeout=600 update
+ExecStart=/bin/bash -c 'apt-get -y -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade; rc=$$?; echo "=== $$(date -Is) done rc=$$rc"; exit $$rc'

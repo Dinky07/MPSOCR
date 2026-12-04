@@ -606,6 +606,43 @@ def host_state():
     return st
 
 
+_LAST_UPD = {"at": None}
+
+
+def update_run_state():
+    """875 (Dino 4 Dec 2026): the dashboard's Run updates units - running now, how the last run ended, the log's tail."""
+    rc, out, _ = run(["systemctl", "show", "mps-host-update", "mps-host-update-all",
+                      "-p", "Id,ActiveState,Result,ExecMainStartTimestamp,ExecMainExitTimestamp"], 10)
+    units, cur = [], {}
+    for line in out.splitlines() + [""]:
+        if not line.strip():
+            if cur:
+                units.append(cur)
+            cur = {}
+            continue
+        k, _, v = line.partition("=")
+        cur[k] = v.strip()
+    ts = lambda v: (re.search(r"\d{4}-\d\d-\d\d \d\d:\d\d(:\d\d)?", v or "") or [None])[0]
+    running = [u for u in units if u.get("ActiveState") in ("activating", "active", "reloading")]
+    done = sorted([u for u in units if ts(u.get("ExecMainExitTimestamp"))], key=lambda u: ts(u["ExecMainExitTimestamp"]))
+    st = {"running": bool(running), "unit": running[0]["Id"] if running else None,
+          "started": ts(running[0].get("ExecMainStartTimestamp")) if running else None, "last": None, "log": []}
+    if done:
+        u = done[-1]
+        st["last"] = {"unit": u.get("Id"), "result": u.get("Result"), "at": ts(u.get("ExecMainExitTimestamp"))}
+    try:
+        with open("/var/log/mps-host-update.log", "rb") as fh:
+            fh.seek(0, 2); fh.seek(max(0, fh.tell() - 4000))
+            st["log"] = fh.read().decode("utf-8", "replace").splitlines()[-10:]
+    except OSError:
+        pass
+    at = st["last"] and st["last"]["at"]
+    if at != _LAST_UPD["at"]:                         # a run just finished: count what is still waiting again
+        _LAST_UPD["at"] = at
+        _PROBE.pop("updates", None)
+    return st
+
+
 def status(cfg):
     root = Path(cfg["root"])
     flags = root / "flags"
@@ -708,6 +745,7 @@ def status(cfg):
         "queue": cached("queue", 20, queue_state, cfg),
         "updates": cached("updates", 600, updates_state),               # 873
         "host": host_state(),                                            # 874
+        "update_run": cached("update_run", 5, update_run_state),        # 875
     }
 
 
@@ -2253,10 +2291,12 @@ def _do_action(cfg, body):
 
     if a == "host":                                       # 874 (Dino 4 Dec): restart / shut down the box, or cancel that
         op = body.get("op")
-        need = {"reboot": "RESTART", "poweroff": "SHUT DOWN", "cancel": None}
+        need = {"reboot": "RESTART", "poweroff": "SHUT DOWN", "cancel": None, "update": None, "update-all": "NVIDIA"}   # 875
         if op not in need or (need[op] and str(body.get("confirm") or "").strip().upper() != need[op]):
             raise ValueError("not confirmed")
-        rc, out, err = run(["sudo", "-n", "/usr/bin/systemctl", "start", f"mps-host-{op}"], 30)
+        if op.startswith("update") and update_run_state()["running"]:
+            raise ValueError("updates are already running")
+        rc, out, err = run(["sudo", "-n", "/usr/bin/systemctl", "start", f"mps-host-{op}"] + (["--no-block"] if op.startswith("update") else []), 30)
         if rc != 0:
             raise RuntimeError(err or f"mps-host-{op} failed")
         with open(root / "reports" / "host_actions.log", "a", encoding="utf-8") as fh:
@@ -2763,7 +2803,7 @@ function queueCard(q,d){                       // Dino 6 Nov: what the worker an
   if(up.length)h+=`<details style="margin-top:8px"><summary class="small"><b>Next 24 h</b> <span class="muted">${up.length} scheduled · next ${esc(up[0].at.slice(11))} ${esc((up[0].what||up[0].unit).slice(0,40))}</span></summary>
     ${up.map(u=>`<div class="small" style="margin-top:3px" title="${esc(u.unit)}"><b>${esc(u.at.slice(11))}</b> <span class="muted">in ${dur(u.in_s)}</span> · ${esc((u.what||u.unit).slice(0,110))}</div>`).join("")}</details>`;
   return h+`</div>`}
-function updCard(u){   // 873 (Dino 4 Dec): available updates, reboot due, NVIDIA driver loaded vs installed
+function updCard(u,r){   // 873 (Dino 4 Dec): available updates, reboot due, NVIDIA driver loaded vs installed
   if(!u)return "";
   const cls=u.nvidia_mismatch?"bad":(!u.ok||u.security||u.reboot)?"warn":"ok";
   const lu=u.last_upgrade;
@@ -2775,7 +2815,7 @@ function updCard(u){   // 873 (Dino 4 Dec): available updates, reboot due, NVIDI
     ${u.nvidia_mismatch?`<div class="small" style="margin-top:6px;color:var(--bad);font-weight:600">NVIDIA driver ${esc(u.nvidia_loaded)} running, ${esc(u.nvidia_installed)} installed: reboot after hours (do not restart the Ollama container before then)</div>`:""}
     ${u.reboot?`<div class="small" style="margin-top:6px;color:var(--warn)">Reboot needed${(u.reboot_pkgs||[]).length?" for "+esc(u.reboot_pkgs.join(", ")):""}</div>`:""}
     ${lu?`<div class="small muted" style="margin-top:4px">Last upgrade ${esc(String(lu.at||"").slice(0,16))} · ${lu.count} package(s)${lu.auto?" (automatic)":" (by hand)"}</div>`:""}
-    <div class="small muted">NVIDIA driver updates: ${u.nvidia_manual?"by hand only":"<b>automatic</b>"}</div>
+    <div class="small muted">NVIDIA driver updates: ${u.nvidia_manual?"by hand only":"<b>automatic</b>"}</div>${updRun(r,u)}
     ${pk.length?`<details style="margin-top:6px"><summary class="small">Packages</summary>${pk.slice(0,60).map(p=>`<div class="small"${p.security?' style="color:var(--warn)"':""}>${esc(p.name)} <span class="muted">${esc(p.old)} → ${esc(p.new)}</span></div>`).join("")}${pk.length>60?`<div class="small muted">… and ${pk.length-60} more</div>`:""}</details>`:""}</div>`}
 function hostCard(h,u){   // 874 (Dino 4 Dec): restart / shut down mps-frigate from here
   if(!h)return "";const s=h.scheduled,need=u&&(u.reboot||u.nvidia_mismatch);
@@ -2793,6 +2833,18 @@ function hostAsk(op){
   const v=prompt(msg,"");if(v==null)return;
   if(v.trim().toUpperCase()!=word){toast("Not confirmed - nothing done");return}
   act({action:"host",op,confirm:v},op=="reboot"?"Restart in 1 minute":"Shutdown in 1 minute")}
+function updRun(r,u){   // 875 (Dino 4 Dec): run the waiting updates from here
+  if(!r)return "";const l=r.last,log=(r.log||[]).join("\n");
+  const logHtml=log?`<details style="margin-top:4px"><summary class="small">Update log</summary><pre style="white-space:pre-wrap;margin:4px 0 0;font-size:11px">${esc(log)}</pre></details>`:"";
+  if(r.running)return `<div class="small" style="margin-top:6px;color:var(--warn);font-weight:600">Updating${r.unit=="mps-host-update-all.service"?" (with NVIDIA)":""} since ${esc(String(r.started||"").slice(11,16))}…</div>${logHtml}`;
+  return `<div class="row">${u&&u.count?`<button onclick="updAsk('update',${u.count-(u.nvidia||0)})">Run updates</button>`:""}${u&&u.nvidia?`<button class="danger" onclick="updAsk('update-all',${u.count})">Include NVIDIA</button>`:""}</div>
+    ${l?`<div class="small muted" style="margin-top:4px">Last run ${esc(String(l.at||"").slice(0,16))}: <b style="color:${l.result=="success"?"var(--ok)":"var(--bad)"}">${l.result=="success"?"done":esc(l.result||"?")}</b></div>`:""}${logHtml}`}
+function updAsk(op,n){
+  if(op=="update"){if(!confirm(`Install ${n} waiting update(s) now?\n\nThe NVIDIA driver is left alone. Services are not restarted; if a reboot is needed the Updates and Host cards say so.`))return;
+    return act({action:"host",op:"update"},"Updates started")}
+  const v=prompt("Install every waiting update INCLUDING the NVIDIA driver?\n\nThe readers keep working on the running driver, but nvidia-smi and any restarted Ollama container fail until the box is restarted - restart the host straight after (Host card).\n\nType NVIDIA to confirm.","");
+  if(v==null)return;if(v.trim().toUpperCase()!="NVIDIA"){toast("Not confirmed - nothing done");return}
+  act({action:"host",op:"update-all",confirm:v},"Updates (with NVIDIA) started")}
 function render(d){
   last=d;$("#upd").textContent=d.host+" · updated "+new Date(d.now).toLocaleTimeString();
   const svc=n=>d.services.find(s=>s.name==n);
@@ -2857,7 +2909,7 @@ function render(d){
     ${al.map(a=>`<div class="small" style="margin-top:6px"><b>${esc(a.unit)}</b> failed ${esc(a.at)} <button class="btn small" style="float:right" onclick="act({action:'clear_alert',flag:'${esc(a.flag)}'},'alert cleared')">Clear</button>
       <pre style="white-space:pre-wrap;margin:4px 0 0;font-size:12px;color:var(--bad)">${esc(a.text)}</pre></div>`).join("")}</div>`:"";
   $("#health").innerHTML=ax+svcCard("Worker",svc("mps-ocr-worker"),wx,d.worker_paused&&svc("mps-ocr-worker")?.active=="active")
-    +queueCard(d.queue,d)+svcCard("NAS collector",svc("mps-ocr-collector"),cx)+ox+gx+sx+disk+updCard(d.updates)+hostCard(d.host,d.updates);
+    +queueCard(d.queue,d)+svcCard("NAS collector",svc("mps-ocr-collector"),cx)+ox+gx+sx+disk+updCard(d.updates,d.update_run)+hostCard(d.host,d.updates);
   const via=t=>{const v=t.via_today||{},c=v.cpu||0,g=(v.gpu_after_cpu||0)+(v.builtin||0)+(v.command||0);
     return t.cpu_first?`<div class="small muted">CPU-first · today ${c} CPU, ${g} GPU</div>`:""};
   $("#types").innerHTML=d.types.map(t=>`<tr><td><b>${esc(t.label)}</b>${via(t)}</td>
