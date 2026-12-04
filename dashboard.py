@@ -272,7 +272,7 @@ def gpu_state():
     rc, out, err = run(["nvidia-smi", "--query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
                         "--format=csv,noheader,nounits"])
     if rc != 0 or not out:
-        return {"present": True, "error": err[:150]}
+        return {"present": True, "error": ((err or out or "").strip() or "nvidia-smi failed (rc %s)" % rc)[:150]}   # 872: NVML errors come on stdout
     gpus = []
     for line in out.splitlines():
         p = [x.strip() for x in line.split(",")]
