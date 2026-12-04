@@ -111,8 +111,12 @@ def ocr_pages(pdf, max_pages=4, dpi=300, upright=False):
         return subprocess.run(["tesseract", f, "stdout", "--psm", "6"], capture_output=True, text=True, timeout=300).stdout
 
     with tempfile.TemporaryDirectory() as td:
-        subprocess.run(["pdftoppm", "-r", str(dpi), "-gray", "-png", "-l", str(max_pages), str(pdf), os.path.join(td, "p")],
-                       check=True, capture_output=True, timeout=300)
+        if str(pdf).lower().endswith((".jpg", ".jpeg", ".png")):     # 881: a photo, not a PDF - pdftoppm cannot open it
+            from PIL import Image
+            Image.open(str(pdf)).convert("L").save(os.path.join(td, "p-1.png"))
+        else:
+            subprocess.run(["pdftoppm", "-r", str(dpi), "-gray", "-png", "-l", str(max_pages), str(pdf), os.path.join(td, "p")],
+                           check=True, capture_output=True, timeout=300)
         out = []
         for f in sorted(x for x in os.listdir(td) if "_r" not in x):
             src = os.path.join(td, f)

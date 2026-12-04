@@ -433,6 +433,11 @@ def tidy(d, rel, source_folder=None, source_pdf=None, source_modified=None, sour
     if nd and nd != d.get("date_iso"):
         chk.append(f"date read as {d.get('date_iso') or d.get('date_as_written') or 'nothing'}: {nd} taken from the file name")
         d["date_read"], d["date_iso"], d["date_from_name"] = d.get("date_iso"), nd, True
+    rl = d.get("lines")                      # 881: the model sometimes returns a line (or all of them) as plain text
+    if rl and (not isinstance(rl, list) or any(not isinstance(l, dict) for l in rl)):
+        good = [l for l in rl if isinstance(l, dict)] if isinstance(rl, list) else []
+        chk.append(f"{(len(rl) - len(good)) if isinstance(rl, list) else 'the'} line(s) came back as plain text, not as a row: left out")
+        d["lines"] = good
     for l in d.get("lines") or []:
         l["qty"] = num(l.get("qty")); l["unit_price"] = num(l.get("unit_price"))
     # unit prices against what this supplier was paid for the same item on checked orders (price_memory.py)

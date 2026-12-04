@@ -27,6 +27,10 @@ import sidecar_lock                       # one lock per sidecar for every write
 import model_call                         # every Ollama request goes through here
 import mps_jobs                           # job numbers, allocations, scan-date checks: one rule for every reader
 try:
+    import intake_convert                 # 881 (Dino 4 Dec): Office files -> PDF, email attachments out, before reading
+except Exception:
+    intake_convert = None
+try:
     import jt_copy                        # 751 (17 Nov 2026): white / yellow / blue / pink copy of the carbon JT
 except Exception:
     jt_copy = None
@@ -947,6 +951,21 @@ class Worker:
                 if not p.is_file() or IGNORE.search(p.name) or (not gpu_ok and p in self.deferred):
                     continue
                 if not self.lane_wants(folder, p):
+                    continue
+                if p.suffix.lower() not in ACCEPT and intake_convert and p.suffix.lower() in intake_convert.CONVERT:
+                    # 881 (Dino 4 Dec): xls / doc -> PDF, an email's attachments taken out; the results are queued here
+                    st = p.stat()
+                    sig = (st.st_size, st.st_mtime)
+                    prev = self.sizes.get(p)
+                    if prev is None or prev[0] != sig:
+                        self.sizes[p] = (sig, time.time())
+                    elif time.time() - prev[1] >= stable:
+                        self.sizes.pop(p, None)
+                        try:
+                            intake_convert.handle(p, folder, self.root, log)
+                        except Exception as e:
+                            log.warning("not converted, moving to failed: %s (%s)", p, e)
+                            self.fail(folder, p, f"{type(e).__name__}: {e}"[:600])
                     continue
                 if p.suffix.lower() not in ACCEPT:
                     log.warning("unsupported file type, moving to failed: %s", p)
