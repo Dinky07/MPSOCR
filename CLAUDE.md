@@ -70,3 +70,4 @@ commands from the Claude app. The cloud "MPS Business Database" chat also change
   is still recorded as "not readable".
 - Open (Dino to decide): the weekly numbers retrain no longer fits its weekend window - 14,183 training orders x 2 epochs
   ran out of time on 29 Nov (16.9 h limit) with the worker paused 21 h; last retrain that finished: 1 Nov (4,128 orders).
+- 892: weekly numbers retrain PAUSED by Dino 7 Dec 2026 - flag /srv/ocr/scans/pipeline/flags/numbers_weekly_off (checked by numbers_weekly_start.sh). Remove the file to resume; do not remove it without his word. Starting mps-numbers-weekly by hand still works.
