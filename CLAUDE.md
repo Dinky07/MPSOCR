@@ -56,3 +56,17 @@ commands from the Claude app. The cloud "MPS Business Database" chat also change
 - 886: `ws_reader.read_model` - Ollama HTTP 500 "prediction aborted, token repeat limit reached" (the model loops on a
   page shown with the worked examples) -> the page is read once more without them; the sheet gets a check line.
 - Error notes and junk are never deleted: `deleted/_error_notes/<date>/<Type>/`, `deleted/<Type>/`.
+
+## GPUs: who uses which card (889, 7 Dec 2026)
+- RTX 4060 Ti (16 GB): Ollama (pinned, 17 Nov) and every PyTorch job from `/srv/ml/train-venv`.
+  RTX 2070 Super (8 GB): the `mps-upright` (PaddleOCR) container only; Paddle keeps almost all 8 GB once it has run.
+- `gpu_env.sh (889)`: `CUDA_VISIBLE_DEVICES=<the 4060 Ti's UUID>`. **Every launcher that runs PyTorch must source it**
+  (done: `numbers_run.sh`, `numbers_pass_run.sh`, `numbers_all.sh`, `numbers_ab.sh`, `numbers_shadow_run.sh`; not yet:
+  `ab_finish.sh`, `after_train.sh`, `jt_lora_run.sh`, `rjt_shadow_run.sh`, `training.py` finetune - add the line before
+  running any of them). Without it Unsloth/PyTorch open both cards and fail on the full 2070 with
+  "CUDA error: out of memory ... cuDevicePrimaryCtxRetain" (mps-numbers-weekly 6 Dec; nightly numbers pass 5 Dec).
+- 890: `numbers_pass.py` does not record a failed model call on the order (it is passed again next run), stops when the
+  first three calls all fail, exit code 1 and `"errors"` in the summary. A page pdftoppm cannot render (a JPG order)
+  is still recorded as "not readable".
+- Open (Dino to decide): the weekly numbers retrain no longer fits its weekend window - 14,183 training orders x 2 epochs
+  ran out of time on 29 Nov (16.9 h limit) with the worker paused 21 h; last retrain that finished: 1 Nov (4,128 orders).
