@@ -16,6 +16,7 @@ ROOT=$(python3 -c 'import json;print(json.load(open("/srv/ocr/pipeline/config.js
 OLL=$(python3 -c 'import json;print(json.load(open("/srv/ocr/pipeline/config.json"))["ollama_url"].rstrip("/"))')
 RUNID=run-$(date +%Y%m%d-%H%M); R=$D/$RUNID
 export HF_HOME=/srv/ocr/hf-cache PYTHONUNBUFFERED=1
+. /srv/ocr/pipeline/gpu_env.sh      # 889: PyTorch sees only the 4060 Ti (the 2070 Super belongs to mps-upright)
 TEST_MAX=${TEST_MAX:-0}              # 0 = every test order
 EPOCHS=${EPOCHS:-2}
 EVAL_BUDGET=${EVAL_BUDGET:-14400}    # seconds kept for scoring both models

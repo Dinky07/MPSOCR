@@ -11,6 +11,7 @@ OLL=$(python3 -c 'import json;print(json.load(open("/srv/ocr/pipeline/config.jso
 DAY=${1:-$(date +%F)}; shift || true
 LOG=$ROOT/reports/numbers_pass_$DAY.log
 export HF_HOME=/srv/ocr/hf-cache PYTHONUNBUFFERED=1
+. /srv/ocr/pipeline/gpu_env.sh      # 889: PyTorch sees only the 4060 Ti (the 2070 Super belongs to mps-upright)
 exec > >(tee -a "$LOG") 2>&1
 say() { echo "$(date '+%F %T') $*"; }
 AS=""; [ "$(id -u)" = 0 ] && AS="sudo -u dinoc -E"

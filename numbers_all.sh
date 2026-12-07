@@ -8,6 +8,7 @@ P=/srv/ocr/pipeline; V=/srv/ml/train-venv/bin/python; R=/srv/ocr/scans/pipeline;
 exec >> "$R/reports/numbers_all_$DAY.log" 2>&1
 exec 9>/tmp/numbers_all.lock; flock -n 9 || { echo "$(date) another numbers_all is running"; exit 0; }
 export HF_HOME=/srv/ocr/hf-cache PYTHONUNBUFFERED=1
+. /srv/ocr/pipeline/gpu_env.sh      # 889: PyTorch sees only the 4060 Ti (the 2070 Super belongs to mps-upright)
 say() { echo "$(date '+%F %T') $*"; }
 left() { cd /srv/ml/numbers && $V $P/numbers_pass.py --day "$DAY" --count --all-unchecked 2>/dev/null | grep -oE '^[0-9]+ order' | grep -oE '[0-9]+' | head -1; }
 for i in $(seq 1 "${MAX_ROUNDS:-9}"); do

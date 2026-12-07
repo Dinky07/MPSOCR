@@ -10,6 +10,7 @@ DAY=${1:-$(date +%F)}
 RUN=$(ls -d $D/run-* 2>/dev/null | while read r; do [ -d $r/lora ] && echo $r; done | tail -1)
 LOG=$ROOT/reports/numbers_shadow_$DAY.log
 export HF_HOME=/srv/ocr/hf-cache PYTHONUNBUFFERED=1
+. /srv/ocr/pipeline/gpu_env.sh      # 889: PyTorch sees only the 4060 Ti (the 2070 Super belongs to mps-upright)
 exec > >(tee -a $LOG) 2>&1
 cd $D
 say() { echo "$(date '+%F %T') $*"; }
