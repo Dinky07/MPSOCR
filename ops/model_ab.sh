@@ -6,6 +6,8 @@
 #   bash ops/model_ab.sh qwen3.5:9b               # current setup, then the new model with and without worked examples
 #   bash ops/model_ab.sh qwen3.5:9b po,jt         # only some types
 #   SKIP_CURRENT=1 bash ops/model_ab.sh qwen3-vl:8b-instruct   # reuse the current-setup report of an earlier run
+#   SKIP_CURRENT=1 bash ops/model_ab.sh llamacpp/qwen4        # Qwen4 through llama.cpp: ops/qwen4_server.sh is started
+#                                                             # after the current-setup pass and stopped at the end
 #
 # Run it from a checkout of this branch (a git worktree beside the live folder is fine); it reads the live config via
 # MPS_OCR_CONFIG (default /srv/ocr/pipeline/config.json) and only writes reports under <root>/regression/reports/.
@@ -28,14 +30,19 @@ say() { echo "== $(date +%H:%M) $*"; }
 for u in mps-ocr-training mps-train-now mps-weekend-train mps-jt-night mps-numbers-weekly; do
   systemctl is-active --quiet "$u.service" && { say "$u is running (GPU): not starting"; exit 1; }
 done
-curl -sf "$URL/api/tags" | grep -q "\"$MODEL\"" || { say "$MODEL is not pulled yet: ollama pull $MODEL"; exit 1; }
+LLAMA=; [[ "$MODEL" == llamacpp/* ]] && LLAMA=1
+if [[ -n "$LLAMA" ]]; then
+  find /srv/ml/gguf/qwen4 -name "*.gguf" 2>/dev/null | grep -q . || { say "no GGUF in /srv/ml/gguf/qwen4: bash ops/qwen4_server.sh download"; exit 1; }
+else
+  curl -sf "$URL/api/tags" | grep -q "\"$MODEL\"" || { say "$MODEL is not pulled yet: docker exec ollama ollama pull $MODEL"; exit 1; }
+fi
 say "Ollama $(curl -sf "$URL/api/version")  model $MODEL  types $TYPES"
 n=$($REG list 2>/dev/null | grep -cE "^(po|jt|ws) " || true)
 [[ "$n" -gt 0 ]] || say "the regression set looks empty: run  python3 $HERE/regression.py build  first (see list)"
 
 # --- hold the worker and wait until it is idle -----------------------------------------------------------------
 echo "model A/B $MODEL (ops/model_ab.sh, $(date -Is))" > "$ROOT/PAUSE"
-trap 'rm -f "$ROOT/PAUSE"; say "PAUSE removed, worker resumes"' EXIT
+trap '[[ -n "$LLAMA" ]] && bash "$HERE/ops/qwen4_server.sh" stop; rm -f "$ROOT/PAUSE"; say "PAUSE removed, worker resumes"' EXIT
 say "PAUSE set, waiting for the worker to finish its current document"
 for i in $(seq 1 60); do
   python3 -c 'import json,sys;sys.exit(0 if not json.load(open(sys.argv[1])).get("current") else 1)' "$ROOT/status.json" 2>/dev/null && break
@@ -46,6 +53,9 @@ done
 last() { ls -t "$ROOT/regression/reports/"*"-$1.json" 2>/dev/null | head -1; }
 if [[ -z "${SKIP_CURRENT:-}" || -z "$(last current)" ]]; then
   say "1/3 current setup"; $REG run --types "$TYPES" --label current
+fi
+if [[ -n "$LLAMA" ]]; then
+  bash "$HERE/ops/qwen4_server.sh" start || exit 1
 fi
 say "2/3 $MODEL with the worked examples";    $REG run --types "$TYPES" --label "$TAG-few"  --model "$MODEL"
 say "3/3 $MODEL without worked examples";     $REG run --types "$TYPES" --label "$TAG-zero" --model "$MODEL" --fewshot none

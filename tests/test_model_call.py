@@ -44,6 +44,33 @@ class ModelCallTest(unittest.TestCase):
                 model_call.chat(o.url, {"model": m}, 5)
                 self.assertEqual(o.requests[-1][2], {"model": m})  # other models: body unchanged
 
+    def test_llamacpp_route(self):
+        reply = {"model": "q4", "choices": [{"message": {"content": '{"a": 1}'}, "finish_reason": "stop"}],
+                 "usage": {"prompt_tokens": 7, "completion_tokens": 3}}
+        with FakeOllama(reply) as o:
+            os.environ["MPS_OCR_LLAMACPP_URL"] = o.url
+            try:
+                body = {"model": "llamacpp/qwen4", "format": {"type": "object"}, "keep_alive": "5m",
+                        "options": {"temperature": 0, "num_ctx": 9, "num_predict": 50},
+                        "messages": [{"role": "user", "content": "read", "images": ["iVBORxx", "/9j/yy"]}]}
+                r = model_call.chat("http://unused", body, 5)
+                self.assertEqual(model_call.chat_content("http://unused", body, 5), '{"a": 1}')
+            finally:
+                del os.environ["MPS_OCR_LLAMACPP_URL"]
+            method, path, sent = o.requests[0]
+            self.assertEqual(path, "/v1/chat/completions")
+            self.assertEqual(sent["model"], "qwen4")
+            self.assertEqual(sent["max_tokens"], 50)
+            self.assertEqual(sent["chat_template_kwargs"], {"enable_thinking": False})
+            self.assertEqual(sent["response_format"]["json_schema"]["schema"], {"type": "object"})
+            c = sent["messages"][0]["content"]
+            self.assertEqual(c[0], {"type": "text", "text": "read"})
+            self.assertEqual(c[1]["image_url"]["url"], "data:image/png;base64,iVBORxx")
+            self.assertEqual(c[2]["image_url"]["url"], "data:image/jpeg;base64,/9j/yy")
+        self.assertEqual(r["message"]["content"], '{"a": 1}')
+        self.assertEqual((r["done_reason"], r["prompt_eval_count"], r["eval_count"]), ("stop", 7, 3))
+        model_call.unload("http://127.0.0.1:9", "llamacpp/qwen4")      # nothing to unload, no call
+
     def test_down(self):
         self.assertFalse(model_call.is_up("http://127.0.0.1:9", timeout=1))
         with self.assertRaises(urllib.error.URLError):
