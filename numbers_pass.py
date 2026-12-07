@@ -138,6 +138,7 @@ print(f"model loaded in {time.time() - t0:.0f}s, {torch.cuda.memory_allocated() 
 tot = {"orders": 0, "applied": 0, "line_count_differs": 0, "unreadable": 0, "lines_changed": 0, "qty_changed": 0, "price_changed": 0,
        "description_changed": 0}
 rows = []
+errors = 0                                                           # 890: model calls that failed (not readings)
 td = tempfile.mkdtemp()
 for n, (js, pdf) in enumerate(orders, 1):
     s = time.time()
@@ -155,6 +156,18 @@ for n, (js, pdf) in enumerate(orders, 1):
         raw = f"ERROR {ex}"
     nums = parse(raw)
     secs = round(time.time() - s, 1)
+    if nums is None and raw.startswith("ERROR ") and "pdftoppm" not in raw:
+        # 890: the model call itself failed - that is not a reading. Nothing goes into the sidecar, so the order is
+        # passed again next time (5 Dec: every call failed on a CUDA error and five orders were marked "not readable").
+        # A page that cannot be rendered (pdftoppm) is still recorded as before: trying it again would not help.
+        errors += 1
+        rows.append({"file": js.name, "order": "", "secs": secs, "applied": False, "why": "model call failed: " + " ".join(raw[6:].split())[:160],
+                     "lines": 0, "changed": ""})
+        print(f"  {n}/{len(orders)} model call failed: {' '.join(raw[6:].split())[:200]}", flush=True)
+        if errors == n and errors >= 3:
+            print(f"the first {errors} model calls all failed: stopping, no order was changed", flush=True)
+            break
+        continue
     if not js.exists():                                          # renamed by a dashboard edit while the model ran
         rows.append({"file": js.name, "order": "", "secs": secs, "applied": False, "why": "sidecar renamed/moved during the read; skipped", "lines": 0, "changed": ""})
         continue
@@ -222,7 +235,7 @@ for n, (js, pdf) in enumerate(orders, 1):
     if n % 50 == 0 or n == len(orders):
         print(f"  {n}/{len(orders)}  {secs}s  applied {tot['applied']}, lines changed {tot['lines_changed']}", flush=True)
 
-summary = {"day": a.day, "run": run.name, "dry_run": a.dry_run, **tot,
+summary = {"day": a.day, "run": run.name, "dry_run": a.dry_run, **tot, "errors": errors,
            "secs_per_order": round((time.time() - t0) / max(1, tot["orders"]), 1),
            "gpu_gb_peak": round(torch.cuda.max_memory_allocated() / 2**30, 2), "finished": datetime.now().isoformat(timespec="seconds")}
 out = root / "reports" / f"numbers pass {a.day}{' dry run' if a.dry_run else ''}"
@@ -232,3 +245,5 @@ with open(f"{out}.csv", "w", encoding="utf-8-sig", newline="") as fh:
     w.writerows(rows)
 json.dump(summary, open(f"{out}.json", "w"), indent=1)
 print(json.dumps(summary, indent=1))
+if errors:
+    raise SystemExit(1)                                              # 890: the caller logs "numbers pass failed"
