@@ -30,6 +30,20 @@ class ModelCallTest(unittest.TestCase):
             model_call.unload(o.url, "qwen")
             self.assertEqual(o.requests[-1], ("POST", "/api/generate", {"model": "qwen", "keep_alive": 0}))
 
+    def test_thinking_models_get_think_false(self):
+        with FakeOllama({"message": {"content": "{}"}, "response": ""}) as o:
+            body = {"model": "qwen3.5:9b", "messages": []}
+            model_call.chat(o.url, body, 5)
+            self.assertEqual(o.requests[-1][2], {"model": "qwen3.5:9b", "messages": [], "think": False})
+            self.assertNotIn("think", body)                       # the caller's body is not changed
+            model_call.generate(o.url, {"model": "qwen4:latest"}, 5)
+            self.assertIs(o.requests[-1][2]["think"], False)
+            model_call.chat(o.url, {"model": "qwen3.5:9b", "think": True}, 5)
+            self.assertIs(o.requests[-1][2]["think"], True)        # the caller's own choice stands
+            for m in ("qwen2.5vl:7b", "qwen3-vl:8b-instruct"):
+                model_call.chat(o.url, {"model": m}, 5)
+                self.assertEqual(o.requests[-1][2], {"model": m})  # other models: body unchanged
+
     def test_down(self):
         self.assertFalse(model_call.is_up("http://127.0.0.1:9", timeout=1))
         with self.assertRaises(urllib.error.URLError):

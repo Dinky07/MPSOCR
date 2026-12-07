@@ -88,6 +88,15 @@ class RegressionEndToEnd(unittest.TestCase):
         self.assertEqual(set(run["types"]), {"po"})                               # delivery notes: baseline only
         self.assertEqual(run["types"]["po"]["failed_reads"], 0)
 
+        with FakeOllama({"message": {"content": json.dumps(answer)}, "done_reason": "stop"}) as o:
+            self.cfg["ollama_url"] = o.url
+            p2 = self.quiet(regression.cmd_run, self.cfg, None, "q35", False, "qwen3.5:9b", "none")
+            self.assertTrue(all(r[2]["model"] == "qwen3.5:9b" and r[2]["think"] is False for r in o.requests))
+            self.assertTrue(all(len(r[2]["messages"]) == 1 for r in o.requests))     # no worked examples
+        run2 = json.loads(Path(p2).read_text())
+        self.assertEqual(run2["override"], {"model": "qwen3.5:9b", "fewshot": "none"})
+        self.assertEqual(run2["settings"]["po"]["model"], "qwen3.5:9b")
+
         bad = dict(run)
         bad["types"] = {"po": dict(run["types"]["po"], failed_reads=2)}
         bp = self.root / "bad.json"

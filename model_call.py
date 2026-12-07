@@ -16,12 +16,28 @@ before (worker.py, for example, retries an HTTP 400 at lower resolution and turn
     unload(url, model, timeout)       -> asks Ollama to drop a model from the GPU (keep_alive 0)
     image_b64(path)                   -> a page image as the base64 text Ollama wants in "images"
     check_length(resp, num_predict)   -> raises when the answer stopped at the token cap (684)
+
+Thinking models (7 Dec 2026): Qwen3.5 / 3.6 / 3.8 / Qwen4 "think" before they answer by default, which costs minutes a
+page and can run into num_predict. chat() and generate() add "think": false for those models when the caller did not
+set "think" itself. The model-name prefixes are in THINK_OFF (env MPS_OCR_THINK_OFF, comma separated, "" = never).
+Other models (qwen2.5vl, qwen3-vl:*-instruct) get the body exactly as before.
 """
 import base64
 import json
+import os
 import urllib.request
 
 _HEADERS = {"Content-Type": "application/json"}
+THINK_OFF = tuple(p.strip() for p in os.environ.get("MPS_OCR_THINK_OFF", "qwen3.5,qwen3.6,qwen3.8,qwen4").split(",")
+                  if p.strip())
+
+
+def _no_think(body):
+    """body with "think": false added for a thinking model (see THINK_OFF); the caller's body is not changed."""
+    m = str((body or {}).get("model") or "") if isinstance(body, dict) else ""
+    if not m or "think" in body or not m.lower().startswith(THINK_OFF):
+        return body
+    return dict(body, think=False)
 
 
 def _base(url):
@@ -41,7 +57,7 @@ def _get(url, path, timeout):
 
 def chat(url, body, timeout):
     """POST body to /api/chat and return the parsed reply."""
-    return _post(url, "/api/chat", body, timeout)
+    return _post(url, "/api/chat", _no_think(body), timeout)
 
 
 def chat_content(url, body, timeout):
@@ -51,7 +67,7 @@ def chat_content(url, body, timeout):
 
 def generate(url, body, timeout):
     """POST body to /api/generate and return the parsed reply."""
-    return _post(url, "/api/generate", body, timeout)
+    return _post(url, "/api/generate", _no_think(body), timeout)
 
 
 def loaded(url, timeout=5):

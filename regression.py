@@ -9,6 +9,7 @@ the set is ever a worked example or training data. Copies only: the pipeline's o
     python3 regression.py list                                     # what is in the set
     python3 regression.py baseline                                 # score what the pipeline read when each was checked (no GPU)
     python3 regression.py run [--types po,jt,ws,tc] [--label X] [--pause-worker]   # re-read with the current code (GPU)
+        [--model qwen3.5:9b] [--fewshot none|DIR]  # try another model / worked examples on this run only (config untouched)
     python3 regression.py compare OLD.json NEW.json [--max-drop 0.02]              # exit 1 if a field got worse
 
 Re-reading works for orders (po), job transfers (jt), workshop sheets (ws) and test certificates (tc), the same way their
@@ -183,6 +184,9 @@ def report(kind_docs, label, extra=None):
     for kind, docs in sorted(kind_docs.items()):
         s = scorer.total([d["metrics"] for d in docs])
         s["failed_reads"] = sum(1 for d in docs if d.get("error"))
+        secs = sorted(d["secs"] for d in docs if d.get("secs") is not None)
+        if secs:                                     # a run (not the baseline): how long a read took, for model A/Bs
+            s["median_secs"] = secs[len(secs) // 2]
         s["docs_detail"] = [{"id": d["id"], "wrong": sorted(m for m, (r, n) in d["metrics"].items() if r < n),
                              **({"error": d["error"]} if d.get("error") else {})} for d in docs]
         out["types"][kind] = s
@@ -213,7 +217,17 @@ def cmd_baseline(cfg, types):
     return save_report(cfg, report(docs, "baseline", {"what": "the pipeline's reading when each document was checked"}))
 
 
-def cmd_run(cfg, types, label, pause_worker):
+def override(s, model=None, fewshot=None):
+    """A type's settings with a model / worked-examples folder tried for this run only ("none" = no worked examples)."""
+    s = dict(s)
+    if model:
+        s["model"] = model
+    if fewshot:
+        s["fewshot_dir"] = "" if fewshot.lower() == "none" else fewshot
+    return s
+
+
+def cmd_run(cfg, types, label, pause_worker, model=None, fewshot=None):
     rd = Reader(cfg)
     pause = Path(cfg["root"]) / "PAUSE"
     made_pause = False
@@ -225,7 +239,9 @@ def cmd_run(cfg, types, label, pause_worker):
         for c in cases(cfg, types or REREAD):
             if c["kind"] not in REREAD:
                 continue
-            s = used.setdefault(c["kind"], rd.settings(c["kind"]))
+            if c["kind"] not in used:
+                used[c["kind"]] = override(rd.settings(c["kind"]), model, fewshot)
+            s = used[c["kind"]]
             t0 = time.time()
             try:
                 got, err = rd.read(c, s), None
@@ -237,7 +253,10 @@ def cmd_run(cfg, types, label, pause_worker):
     finally:
         if made_pause:
             pause.unlink(missing_ok=True)
-    return save_report(cfg, report(docs, label, {"settings": used}))
+    extra = {"settings": used}
+    if model or fewshot:
+        extra["override"] = {"model": model, "fewshot": fewshot}
+    return save_report(cfg, report(docs, label, extra))
 
 
 def cmd_compare(old_p, new_p, max_drop, min_counted):
@@ -248,7 +267,8 @@ def cmd_compare(old_p, new_p, max_drop, min_counted):
         if not a or not b:
             print(f"{kind:18} only in {'the new' if b else 'the old'} report")
             continue
-        print(f"{kind:18} overall {a['overall']} -> {b['overall']}   failed reads {a['failed_reads']} -> {b['failed_reads']}")
+        t = f"   median s/doc {a.get('median_secs')} -> {b.get('median_secs')}" if b.get("median_secs") else ""
+        print(f"{kind:18} overall {a['overall']} -> {b['overall']}   failed reads {a['failed_reads']} -> {b['failed_reads']}{t}")
         for m, x, y in scorer.regressions(a, b, max_drop, min_counted):
             worse.append((kind, m, x, y))
             print(f"    WORSE {m}: {x} -> {y}")
@@ -272,6 +292,8 @@ def main():
     r.add_argument("--types")
     r.add_argument("--label", default="run")
     r.add_argument("--pause-worker", action="store_true")
+    r.add_argument("--model", help="read with this Ollama model instead of the configured one (this run only)")
+    r.add_argument("--fewshot", help="worked-examples folder for this run only; 'none' = no worked examples")
     c = sub.add_parser("compare")
     c.add_argument("old")
     c.add_argument("new")
@@ -289,7 +311,7 @@ def main():
     elif a.cmd == "baseline":
         cmd_baseline(cfg, types)
     elif a.cmd == "run":
-        cmd_run(cfg, types, a.label, a.pause_worker)
+        cmd_run(cfg, types, a.label, a.pause_worker, a.model, a.fewshot)
 
 
 if __name__ == "__main__":
