@@ -1370,26 +1370,77 @@ def out_pdf(cfg, t, name, held):
     return p
 
 
-PREVIEW_DIR = Path("/tmp/mps-dash-preview")
+PREVIEW_DIR = Path("/srv/ocr/cache/preview")   # 897: was /tmp/mps-dash-preview, which every reboot emptied
+PREVIEW_KEEP = 3000                              # newest previews kept (about 150 KB each)
+_warm_lock = threading.Lock()
 
 
-def preview_png(cfg, t, name, held):
-    """Page 1 of a queued document as a PNG for the preview pane (336); cached by file, size and modification time."""
-    p = out_pdf(cfg, t, name, held)
+def _preview_path(p):
     st = p.stat()
-    PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
     key = hashlib.sha1(f"{p}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:20]
-    png = PREVIEW_DIR / f"{key}.png"
-    if not png.exists():
-        tmp = PREVIEW_DIR / f"{key}.part"
-        rc, out, err = run(["pdftoppm", "-png", "-scale-to", "1700", "-f", "1", "-l", "1", "-singlefile", str(p), str(tmp)], 60)
-        made = Path(str(tmp) + ".png")
-        if rc != 0 or not made.exists():
-            raise ValueError(f"no preview: {(err or '').strip()[:160]}")
-        os.replace(made, png)
-        for x in sorted(PREVIEW_DIR.glob("*.png"), key=lambda x: x.stat().st_mtime)[:-400]:
-            x.unlink(missing_ok=True)
-    return png.read_bytes()
+    return PREVIEW_DIR / f"{key}.jpg"
+
+
+def _render_preview(p, jpg, background=False):
+    # 897: JPEG at 1400 px instead of PNG at 1700 px: about 10x faster to make and 6x smaller for a scanned page (Dino 9 Dec)
+    PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = PREVIEW_DIR / f"{jpg.stem}.{os.getpid()}-{threading.get_ident()}.part"
+    cmd = ["pdftoppm", "-jpeg", "-jpegopt", "quality=80", "-scale-to", "1400", "-f", "1", "-l", "1", "-singlefile", str(p), str(tmp)]
+    if background:
+        cmd = ["nice", "-n", "19"] + cmd
+    rc, out, err = run(cmd, 60)
+    made = Path(str(tmp) + ".jpg")
+    if rc != 0 or not made.exists():
+        made.unlink(missing_ok=True)
+        raise ValueError(f"no preview: {(err or '').strip()[:160]}")
+    os.replace(made, jpg)
+
+
+def _prune_previews():
+    try:
+        olds = sorted(PREVIEW_DIR.glob("*.jpg"), key=lambda x: x.stat().st_mtime)[:-PREVIEW_KEEP]
+    except OSError:
+        return
+    for x in olds:
+        x.unlink(missing_ok=True)
+
+
+def preview_img(cfg, t, name, held):
+    """Page 1 of a queued document as a JPEG for the preview pane (336); cached by file, size and modification time."""
+    p = out_pdf(cfg, t, name, held)
+    jpg = _preview_path(p)
+    if not jpg.exists():
+        _render_preview(p, jpg)
+    return jpg.read_bytes()
+
+
+def warm_previews(cfg, t, res, n=60):
+    """897: make the previews of the first n ready and n held documents of a queue in the background (low priority, one
+    at a time), so a click shows a page already made. Runs when the queue is loaded; skips if a pass is still going."""
+    if not _warm_lock.acquire(blocking=False):
+        return
+    rows = [(x.get("file") or "", False) for x in (res.get("ready") or [])[:n]] + \
+           [(x.get("file") or "", True) for x in (res.get("held") or [])[:n]]
+
+    def go():
+        made = 0
+        try:
+            for name, held in rows:
+                if not name.lower().endswith(".pdf"):
+                    continue
+                try:
+                    p = out_pdf(cfg, t, name, held)
+                    jpg = _preview_path(p)
+                    if not jpg.exists():
+                        _render_preview(p, jpg, background=True)
+                        made += 1
+                except (ValueError, OSError):
+                    pass
+            if made:
+                _prune_previews()
+        finally:
+            _warm_lock.release()
+    threading.Thread(target=go, daemon=True).start()
 
 
 # fields that can be edited on the dashboard, per document type (anything else in the request is ignored)
@@ -2484,9 +2535,11 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/out":
                     g = lambda n: q.get(n, [""])[0]
                     sorts = {"ready": (g("sort") or None, g("dir") == "desc"), "held": (g("hsort") or None, g("hdir") == "desc")}
-                    return self.send(200, out_queue(cfg, t, sorts=sorts, check=g("check") or None))
+                    res = out_queue(cfg, t, sorts=sorts, check=g("check") or None)
+                    warm_previews(cfg, t, res)
+                    return self.send(200, res)
                 if path == "/api/preview":
-                    return self.send(200, preview_png(cfg, t, name, q.get("held", ["0"])[0] == "1"), "image/png")
+                    return self.send(200, preview_img(cfg, t, name, q.get("held", ["0"])[0] == "1"), "image/jpeg")
                 p = out_pdf(cfg, t, name, q.get("held", ["0"])[0] == "1")
                 safe = re.sub(r'[^\w .()\-]', "_", p.name)
                 return self.send(200, p.read_bytes(), "application/pdf", {"Content-Disposition": f'inline; filename="{safe}"'})
