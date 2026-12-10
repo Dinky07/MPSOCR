@@ -7,7 +7,8 @@ A scanned batch (one PDF, many pages, often upside down) is turned into one PDF 
      kept as scanned and only the barcode is used.
   2. Each page is checked for the delivery-note barcode (zbarimg). The barcode is the Sage invoice number (IN106905).
      A page with the barcode starts a new delivery note; every following page without one (packing list, release
-     note, signed copy...) belongs to that delivery note. If the barcode can't be read, the printed
+     note, signed copy...) belongs to that delivery note. A page with the SAME number as the delivery note it follows
+     (page 2 of 5, or a second copy) stays with it (Dino 10 Dec 2026: IN94012, five barcoded pages, came out as five). If the barcode can't be read, the printed
      "Document No IN......" in the delivery-note header is used instead (flagged).
   3. The number is looked up in sage_invoices.csv (MPSBusiness rpt.vw_SalesDocuments, D150, written to the pipeline
      share by the PC sync): date, customer, account, customer order, job, rep and the lines.
@@ -327,7 +328,8 @@ def read(pdf, root, cfg, sage, log=None, name=None):
 
     groups = []
     for p in pages:
-        if p["dn"] or not groups:
+        same = bool(groups and p["dn"] and groups[-1][0]["dn"] and p["dn"] == groups[-1][0]["dn"])
+        if (p["dn"] and not same) or not groups:
             groups.append([p])
         else:
             groups[-1].append(p)
