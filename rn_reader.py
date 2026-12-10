@@ -73,6 +73,10 @@ RN_ANCHORS = [re.compile(x, re.I) for x in (
 WELDER_PAGE = re.compile(r"WELDER\s*/\s*OPERATOR|WELDER.{0,40}(?:QUALIFICATION|PERFORMANCE|CERTIFICATE)|"
                          r"(?:QUALIFICATION|PERFORMANCE).{0,30}WELDER|AUTHENTICATION\s+OF\s+COMP|SIX.?MONTHLY", re.I | re.S)
 ID_NUMBER = re.compile(r"(?<!\d)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])[ ]?\d{4}[ ]?\d{3}(?!\d)")   # 13 digits starting yymmdd
+# 914: the divider page that starts every data book section (logo, the section title in a box, "ITEM - n.", customer,
+# contract number, "MPS NO:"). It ends the release note before it: what follows belongs to that section.
+DIVIDER_ITEM = re.compile(r"ITEM\s*[-\u2013\u2014.:]?\s*\d{1,2}\b", re.I)
+DIVIDER_HEAD = re.compile(r"MPS\s*N[O0]\b|CONTRACT\s+N|PROJECT\s+N", re.I)
 SUPPORT = [("welder_certificate", WELDER_PAGE),
            ("job_transfer", re.compile(_w("JOB", "TRANSFER"), re.I)),
            ("item_list", re.compile(r"ITEM\s+LIST\s+FOR\s+RELEASE", re.I)),
@@ -82,7 +86,7 @@ SUPPORT = [("welder_certificate", WELDER_PAGE),
            ("workshop_sheet", re.compile(r"CORROSION\s+(?:INT|EXT)|COPYRIGHT|MPS\s+DWG|SHEET\s+NO|\bMTO\b", re.I)),
            ("delivery_note", re.compile(_w("DELIVERY", "NOTE"), re.I)),
            ("packing_list", re.compile(_w("PACKING", "LIST"), re.I))]
-KIND_LABEL = {"release_note": "Release note", "welder_certificate": "Welder certificate page", "job_transfer": "Job transfer", "item_list": "Item list for release",
+KIND_LABEL = {"release_note": "Release note", "welder_certificate": "Welder certificate page", "divider": "Data book divider", "job_transfer": "Job transfer", "item_list": "Item list for release",
               "inspection_request": "Request for inspection", "test_cert": "Test certificate", "workshop_sheet": "Workshop sheet",
               "delivery_note": "Delivery note", "packing_list": "Packing list", "other": "Other page", "blank": "Blank page"}
 _MARK = re.compile(r"\bP\s*([1-9Il|])\s*/\s*([1-9])\b")
@@ -92,6 +96,8 @@ def page_kind(text):
     t = text or ""
     if sum(1 for rx in RN_ANCHORS if rx.search(t)) >= 2:
         return "release_note"
+    if DIVIDER_ITEM.search(t) and DIVIDER_HEAD.search(t) and len(re.findall(r"[A-Za-z]{4,}", t)) < 90:
+        return "divider"
     for k, rx in SUPPORT:
         if rx.search(t):
             return k
@@ -691,7 +697,9 @@ def read(pdf, cfg=None, log=None, name=None):
             else:
                 groups.append({"rn": [p], "pages": [p]})
         else:
-            if not groups:
+            # 914: a data book divider or a welder certificate page is never a supporting page of the release note
+            # before it: it starts a group of its own (held as "no release note" until the QC reader takes it)
+            if not groups or (p["kind"] in ("divider", "welder_certificate") and groups[-1]["rn"]):
                 groups.append({"rn": [], "pages": []})
             groups[-1]["pages"].append(p)
 
