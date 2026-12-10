@@ -130,7 +130,10 @@ class Collector:
             row = self.db.execute("SELECT size, mtime FROM nas_seen WHERE path=?", (str(p),)).fetchone()
             if row and (row[0], row[1]) == sig:
                 continue                                   # already handled this exact file
-            if st.st_mtime < cutoff:
+            # 10 Dec 2026 (runner 904): with "cutoff_only_at_start" the cutoff only kept out what was in the folder when
+            # the source was first watched (all recorded in nas_seen as before_cutoff, skipped above); a file that
+            # appears later is new whatever its modified date (old delivery notes copied in keep their 2022 dates)
+            if st.st_mtime < cutoff and not src.get("cutoff_only_at_start"):
                 self.record(p, *sig, None, "before_cutoff", folder)
                 continue
             prev = self.pending.get(p)

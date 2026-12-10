@@ -21,7 +21,8 @@
         "recursive": true,
         "pattern": "*",
         "only_newer_than": "2026-10-21",
-        "move_after_import": "/mnt/nas-scans/ScanToFile/Chronoscan/Imported/DeliveryNotes"
+        "move_after_import": "/mnt/nas-scans/ScanToFile/Chronoscan/Imported/DeliveryNotes",
+        "cutoff_only_at_start": true
       },
       {
         "path": "/mnt/nas-scans/ScanToFile/Chronoscan/Release Notes",
