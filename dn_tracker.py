@@ -26,6 +26,8 @@ EXCLUDE_ACCOUNTS = {"CAS52D": "CAT CASH SALES STAINLESS STEEL"}
 # 17 Oct Sage export (dn_group6_accounts.csv beside this script) stand in.
 EXCLUDE_GROUPS = {"6": "stainless steel division"}
 GROUP_FALLBACK = Path(__file__).resolve().with_name("dn_group6_accounts.csv")
+# jobs left out of the checking (Dino 10 Dec 2026: 4265D, CAT ALLOYS)
+EXCLUDE_JOBS = {"4265D": "CAT ALLOYS"}
 
 
 def dn_key(s):
@@ -50,6 +52,7 @@ def main():
     inv_p, scan_p, extra_p = root / "sage_invoices.csv", root / "dn_scans.csv", root / "dn_scans_extra.csv"
     invoices, excluded, ex_keys = {}, 0, set()
     ex_group, ex_by = 0, Counter()
+    ex_job = Counter()
     fallback = {}
     if GROUP_FALLBACK.exists():
         for g in csv.DictReader(open(GROUP_FALLBACK, encoding="utf-8-sig")):
@@ -59,6 +62,11 @@ def main():
             continue
         acct = r["CustomerAccount"].strip().upper()
         grp = str(r.get("CustomerGroupID") or "").strip().split(".")[0] if "CustomerGroupID" in r else fallback.get(acct, "")
+        job = str(r.get("JobNumber") or "").strip().upper()
+        if job in EXCLUDE_JOBS and acct not in EXCLUDE_ACCOUNTS and grp not in EXCLUDE_GROUPS:
+            ex_job[job] += 1
+            ex_keys.add(dn_key(r["DocNumber"]))
+            continue
         if acct in EXCLUDE_ACCOUNTS or grp in EXCLUDE_GROUPS:
             excluded += 1
             if acct not in EXCLUDE_ACCOUNTS:
@@ -156,7 +164,8 @@ def main():
                  "Left out (use other delivery notes): " + ", ".join(f"{n} ({k})" for k, n in EXCLUDE_ACCOUNTS.items())
                  + f" - {excluded - ex_group:,} invoices",
                  "Left out (not chased): customers in Sage customer group " + ", ".join(f"{k} ({n})" for k, n in EXCLUDE_GROUPS.items())
-                 + f" - {ex_group:,} invoices" + (f": {', '.join(f'{n} {c}' for n, c in ex_by.most_common(8))}" if ex_by else ""), ""]:
+                 + f" - {ex_group:,} invoices" + (f": {', '.join(f'{n} {c}' for n, c in ex_by.most_common(8))}" if ex_by else ""),
+                 "Left out (not checked): job " + ", ".join(f"{k} ({n}) - {ex_job[k]:,} invoices" for k, n in EXCLUDE_JOBS.items()), ""]:
         sm.append([line])
     sm["A1"].font = Font(bold=True, size=13)
     sm.append(["Month", "Invoices", "Scanned", "Missing", "% scanned"])
