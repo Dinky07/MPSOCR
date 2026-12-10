@@ -66,7 +66,15 @@ def _w(*ws):
 RN_ANCHORS = [re.compile(x, re.I) for x in (
     _w("RELEASE", "NOTE"), _w("RELEASE", "NUMBER"), _w("PROJECT", "DESCRIPTION"), _w("MPS", "PROJECT"),
     _w("QCP", "NUMBER"), r"INSPECTION\s+TO\s+BE\s+PRE?F?OR?MED", _w("RELEASED", "FOR", "DESPATCH"), r"I?TM?E?MENS\s+RELEASE")]
-SUPPORT = [("job_transfer", re.compile(_w("JOB", "TRANSFER"), re.I)),
+# 913 (Dino 10 Dec 2026: Chronoscan\QCScans feeds this reader). The QC scans also hold welder qualification
+# certificates and their six-monthly continuity pages, which print the welder's ID number; 28 such pages follow a
+# release note in the scans of ScanToFile\Joanne (census 912). They must not go to the Release Notes library as
+# supporting pages, so they are a page class of their own and a release note with one behind it is held.
+WELDER_PAGE = re.compile(r"WELDER\s*/\s*OPERATOR|WELDER.{0,40}(?:QUALIFICATION|PERFORMANCE|CERTIFICATE)|"
+                         r"(?:QUALIFICATION|PERFORMANCE).{0,30}WELDER|AUTHENTICATION\s+OF\s+COMP|SIX.?MONTHLY", re.I | re.S)
+ID_NUMBER = re.compile(r"(?<!\d)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])[ ]?\d{4}[ ]?\d{3}(?!\d)")   # 13 digits starting yymmdd
+SUPPORT = [("welder_certificate", WELDER_PAGE),
+           ("job_transfer", re.compile(_w("JOB", "TRANSFER"), re.I)),
            ("item_list", re.compile(r"ITEM\s+LIST\s+FOR\s+RELEASE", re.I)),
            ("inspection_request", re.compile(r"REQUEST\s+FOR\s+INSPECTION", re.I)),
            ("test_cert", re.compile(r"MILL\s*TEST|MATERIAL\s*TEST|INSPECTION\s*CERTIFICATE|TEST\s*CERTIFICATE|EN\s*10204|"
@@ -74,7 +82,7 @@ SUPPORT = [("job_transfer", re.compile(_w("JOB", "TRANSFER"), re.I)),
            ("workshop_sheet", re.compile(r"CORROSION\s+(?:INT|EXT)|COPYRIGHT|MPS\s+DWG|SHEET\s+NO|\bMTO\b", re.I)),
            ("delivery_note", re.compile(_w("DELIVERY", "NOTE"), re.I)),
            ("packing_list", re.compile(_w("PACKING", "LIST"), re.I))]
-KIND_LABEL = {"release_note": "Release note", "job_transfer": "Job transfer", "item_list": "Item list for release",
+KIND_LABEL = {"release_note": "Release note", "welder_certificate": "Welder certificate page", "job_transfer": "Job transfer", "item_list": "Item list for release",
               "inspection_request": "Request for inspection", "test_cert": "Test certificate", "workshop_sheet": "Workshop sheet",
               "delivery_note": "Delivery note", "packing_list": "Packing list", "other": "Other page", "blank": "Blank page"}
 _MARK = re.compile(r"\bP\s*([1-9Il|])\s*/\s*([1-9])\b")
@@ -87,6 +95,8 @@ def page_kind(text):
     for k, rx in SUPPORT:
         if rx.search(t):
             return k
+    if ID_NUMBER.search(t):                # 913: any other page that prints an ID number is treated the same way
+        return "welder_certificate"
     return "other"
 
 
@@ -749,6 +759,12 @@ def read(pdf, cfg=None, log=None, name=None):
                     flags.append(f"check: release number {rn} appears twice in this scan (pages {seen[rn]} and {nos[0]})")
                     f["review"] = "; ".join(flags)
                 seen.setdefault(rn, nos[0])
+            wq = [p["no"] for p in keep if p["kind"] == "welder_certificate"]
+            if wq:                         # 913: never to the Release Notes library with these pages behind it
+                hold = "welder_certificate_pages"
+                flags.append("check: welder certificate pages (they print ID numbers) are behind this release note, page "
+                             + ", ".join(map(str, wq)) + ": not for the Release Notes library - take them out before releasing")
+                f["review"] = "; ".join(flags)
             stem = library_name(f, f"{Path(name or pdf).stem} p{nos[0]}")
         else:
             kinds = [p["kind"] for p in keep]

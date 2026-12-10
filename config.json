@@ -33,6 +33,17 @@
         "move_after_import": "/mnt/nas-scans/ScanToFile/Chronoscan/Imported/ReleaseNotes"
       },
       {
+        "path": "/mnt/nas-scans/ScanToFile/Chronoscan/QCScans",
+        "type_folder": "ReleaseNotes",
+        "source_folder": "ScanToFile\\Chronoscan\\QCScans",
+        "recursive": true,
+        "pattern": "*",
+        "only_newer_than": "2026-12-10",
+        "cutoff_only_at_start": true,
+        "move_after_import": "/mnt/nas-scans/ScanToFile/Chronoscan/Imported/ReleaseNotes",
+        "_note": "Dino 10 Dec 2026 (913): QC scans (Joanne) go to Chronoscan\\QCScans and are read by the release-note reader; a release note with welder certificate pages behind it is held. A router for the other QC document types (QCPs, welding records, NDT) is to follow."
+      },
+      {
         "path": "/mnt/nas-scans/ScanToFile/Chronoscan/JTs Ronin",
         "type_folder": "RoninJobTransfers",
         "recursive": false,
