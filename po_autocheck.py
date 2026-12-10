@@ -259,7 +259,11 @@ for t in ("PurchaseOrders", "PolymerOrders"):
             for x in blocking:
                 block_flags[re.sub(r"\d+", "N", x)[:90]] += 1
         status, diffs, hdr, lines = PD.compare(f, reg)
-        bd = [d for d in diffs if BLOCKING_DIFF(d) and not (sup_ok and d == "Supplier")]
+        # 910 (Dino 10 Dec: "the register is always the gold standard"): with --register-wins a different Job in the
+        # register does not block when the register's job is a real Sage job - the register's job is written
+        reg_job = re.sub(r"\s", "", str((reg or {}).get("job_number") or "")).upper()
+        bd = [d for d in diffs if BLOCKING_DIFF(d) and not (sup_ok and d == "Supplier")
+              and not (a.register_wins and d == "Job" and reg_job in SAGE_JOBS)]
         if not why and not f.get("checked") and reg is not None and status == "check" and bd:
             why = "spreadsheet disagrees: " + ", ".join(bd)
         # Dino 16:57: on hold with only date checks (the spreadsheet differing on something the reader didn't flag):

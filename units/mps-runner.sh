@@ -2,7 +2,7 @@
 # mps-runner: executes *.sh dropped in /srv/ocr/scans/pipeline/_src/run (the O:\pipeline\_src\run share folder)
 # as dinoc (review F11, 28 Oct; root until then), one at a time, writing <name>.log and <name>.rc beside them in run/done/. Started and stopped by hand:
 #   sudo systemctl start mps-runner     sudo systemctl stop mps-runner
-# A file named STOP in the run folder also stops it. Only dinoc can write to the share.
+# A file named STOP in the run folder also stops it. The share is writable by dinoc and, since 9 Dec 2026, through the ocrshare Samba account (force user dinoc).
 set -u
 RUN=/srv/ocr/scans/pipeline/_src/run
 DONE=$RUN/done

@@ -71,3 +71,30 @@ commands from the Claude app. The cloud "MPS Business Database" chat also change
 - Open (Dino to decide): the weekly numbers retrain no longer fits its weekend window - 14,183 training orders x 2 epochs
   ran out of time on 29 Nov (16.9 h limit) with the worker paused 21 h; last retrain that finished: 1 Nov (4,128 orders).
 - 892: weekly numbers retrain PAUSED by Dino 7 Dec 2026 - flag /srv/ocr/scans/pipeline/flags/numbers_weekly_off (checked by numbers_weekly_start.sh). Remove the file to resume; do not remove it without his word. Starting mps-numbers-weekly by hand still works.
+
+## Review of 10 Dec 2026: rules installed (909-910)
+- Order dates: a PDF creation stamp before 2017 is never the scan date (`mps_jobs.PDF_STAMP_MIN_YEAR`). The Canon
+  MF440's clock is 21 years slow and its stamps had started to pass the old "2005 or later" test: 2,110 order dates
+  were moved to 2004-2006. The year-folder and NAS file-date rules stay (877 of 1,029 and 667 of 898 right against the
+  buying register). The neighbouring-orders rule flags only; it no longer changes the date.
+- **The buying register is the gold standard (Dino 10 Dec).** `po_autocheck.py --synced --register-wins [--apply]`
+  writes the register's values onto orders already synced whose row agrees on supplier and line count; review checks
+  do not block, and a different Job in the register wins when it is a Sage job. A row that disagrees on supplier or
+  line count is left for a person: the order number may be misread.
+- `po_date_repair.py [--apply]`: the reader's own date back where the scan stamp moved it into 2000-2009.
+- **A synced sidecar changed on the box is not in SharePoint or SQL until it is sent again.** The PC sync only fills
+  EMPTY library columns. The loop: `po_sp_plan.py --since <time>` (plan.csv in work/po_sp_update/) -> on the PC
+  `Update-SyncedOrders.ps1 -Plan <plan.csv>` (check), then `-Apply` (columns overwritten, files renamed) ->
+  `po_sp_plan.py --finish <results.csv>` (same renames here) -> on the PC `Sync-OcrOutput.ps1 -Reingest <Types>` (SQL;
+  only sidecars changed since their last send go). Dino runs the PC steps.
+- Delivery notes: the Sage invoice list comes from the PC (`SalesDocYears` in C:\MPS\ocr-sync\config.json; 10 since
+  10 Dec 2026, was 6). "Not in Sage" on an old note means older than that list.
+- `flags/process_off_OtherDocuments` and `flags/process_off_SalesQuotes` are back (910): those queues are filled by
+  od_sort / route_sort and the dashboard, never read by the worker. The config notes said so; the flags were missing.
+- Retired (910): the timers mps-tc-reread728, mps-po-feed, mps-tc-feed are stopped; their jobs finished in October and
+  November. `sudo systemctl disable --now` keeps them off after a restart (C:\MPS\mps-frigate\retire-timers-910.sh).
+- The run folder is writable through the `ocrshare` Samba account (force user dinoc, 9 Dec), not only by dinoc: that
+  password can run scripts here as dinoc.
+- Review data and method: scans/harvest/fp/review_908/ and the project doc "OCR pipeline top-down review - rules
+  against the data (2026-12-10)". Not done yet from that review: the collector's "skipped as older than the cutoff"
+  count on the dashboard, and the test-cert size rule (flange tables read into the size column).
