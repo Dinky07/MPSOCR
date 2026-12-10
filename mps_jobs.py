@@ -419,6 +419,9 @@ def scan_times():
     return m
 
 
+PDF_STAMP_MIN_YEAR = 2017      # 909: a PDF creation stamp before this year is never used as the scan date
+
+
 def scan_date(source_folder=None, source_file=None, pdf=None, modified=None, sha256=None):
     """When the paper was scanned, from the most trustworthy evidence available:
        1. the scan file's modified time on the NAS (the scanner wrote it; `modified` from the queue note,
@@ -445,7 +448,10 @@ def scan_date(source_folder=None, source_file=None, pdf=None, modified=None, sha
                 for fmt in ("%a %b %d %H:%M:%S %Y", "%a %b %d %H:%M:%S %Y %Z", "%Y-%m-%dT%H:%M:%S"):
                     try:
                         d = _dt.datetime.strptime(re.sub(r"\s+[A-Z]{3,4}$", "", t) if "%Z" not in fmt else t, fmt).date()
-                        if 2005 <= d.year <= _dt.date.today().year + 1:
+                        # 909 (review 10 Dec 2026): the Canon MF440's clock, 21 years slow, has run on from 2003 into
+                        # 2005-2006, so "2005 or later" no longer keeps its stamps out (2,110 order dates were moved to
+                        # 2004-2006). No scan in the pipeline is older than 2017: an earlier stamp is a wrong clock.
+                        if PDF_STAMP_MIN_YEAR <= d.year <= _dt.date.today().year + 1:
                             return {"date": d, "year": d.year, "source": "pdf"}
                     except ValueError:
                         continue
@@ -556,10 +562,12 @@ def check_order_date(order_number, date_iso, chk, window_days=120, scan=None):
                     best = (gap, td.isoformat())
     where = f"orders {m.group(1)}{min(x[0] for x in nb)}-{m.group(1)}{max(x[0] for x in nb)} are dated around {med.isoformat()}"
     if best:
-        chk.append(f"date read as {s} but {where}: corrected to {best[1]} - check")
-        return best[1], True
+        # 909 (review 10 Dec 2026, Dino): flag only. Against the buying register this correction made 138 right
+        # dates of 420 into 109; the date as read stands and the date that would fit is named for the check.
+        chk.append(f"date read as {s} but {where} ({best[1]} would fit): check")
+        return date_iso, fixed_year
     chk.append(f"date read as {s} but {where}: check")
-    return date_iso, False
+    return date_iso, fixed_year
 
 
 # ---------------------------------------------------------------- apply to a read order

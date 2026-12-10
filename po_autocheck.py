@@ -92,8 +92,19 @@ ap.add_argument("--apply", action="store_true")
 ap.add_argument("--no-reader-only", action="store_true", help="only orders the spreadsheet confirms")
 ap.add_argument("--hold", action="store_true", help="look at out/<type>/hold and release what is clear or checked")
 ap.add_argument("--park", action="store_true", help="move unchecked orders that need review from the queue to hold")
+# 909 (review 10 Dec 2026, Dino: "the register is always the gold standard"): --synced looks at the orders already
+# synced (synced/<type>/<yyyy-mm>/), which the queue run never sees - 9,394 of them agreed with their register row on
+# supplier and line count but kept the reader's own values (unit price right 61%). Only orders with a register row
+# are touched (never "reader only"). --register-wins: review checks do not block when the row agrees on supplier,
+# job and line count; the checks that are left stay on the order. The sidecar is rewritten where it lies; the PC
+# then re-sends it (Sync-OcrOutput.ps1 -Reingest PurchaseOrders,PolymerOrders).
+ap.add_argument("--synced", action="store_true", help="look at synced/<type>/<yyyy-mm> instead of the queue")
+ap.add_argument("--register-wins", action="store_true", help="review checks do not block an order whose register row agrees")
 a = ap.parse_args()
 assert not (a.hold and a.park), "--hold or --park, not both"
+assert not (a.synced and (a.hold or a.park)), "--synced goes with neither --hold nor --park"
+if a.synced:
+    a.no_reader_only = True
 HELD = re.compile(r"^held: ")
 
 
@@ -155,7 +166,8 @@ def _release(js, sc, stamp):
     os.replace(tmp, js)
     D.move_doc(js.parent, js.parent.parent, js.name, json_last=True)
 for t in ("PurchaseOrders", "PolymerOrders"):
-    for js in sorted(glob.glob(str(ROOT / "out" / t / ("hold/*.json" if a.hold else "*.json")))):
+    for js in sorted(glob.glob(str(ROOT / "synced" / t / "*" / "*.json") if a.synced else
+                            str(ROOT / "out" / t / ("hold/*.json" if a.hold else "*.json")))):
         js = Path(js)
         try:
             sc = json.load(open(js, encoding="utf-8"))
@@ -242,7 +254,7 @@ for t in ("PurchaseOrders", "PolymerOrders"):
                       and re.sub(r"\s", "", str(f.get("job_number") or "")).upper() in SAGE_JOBS)
         blocking = [x for x in flags if not ok_flag(x) and not (sup_ok and SUP_FLAG.search(x))
                     and not (job_ok and JOB_FLAG.search(x))]
-        if not why and blocking and not f.get("checked"):
+        if not why and blocking and not f.get("checked") and not (a.register_wins and reg is not None):
             why = "review checks"
             for x in blocking:
                 block_flags[re.sub(r"\d+", "N", x)[:90]] += 1
@@ -343,7 +355,7 @@ for t in ("PurchaseOrders", "PolymerOrders"):
             why_not[f"left on hold: {e}"[:80]] += 1
             why_not[how] -= 1
 
-mode = " hold" if a.hold else " park" if a.park else ""
+mode = " hold" if a.hold else " park" if a.park else " synced" if a.synced else ""
 out = ROOT / "reports" / f"po autocheck{mode} {datetime.now():%Y-%m-%d %H%M}{'' if a.apply else ' dry run'}"
 with open(f"{out}.csv", "w", encoding="utf-8-sig", newline="") as fh:
     w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()) if rows else ["file"])
