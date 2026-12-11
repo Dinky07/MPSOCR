@@ -659,7 +659,18 @@ def read(pdf, cfg=None, log=None, name=None):
             if log:
                 log.warning("release note page %s: %s; retrying once", p["no"], e)
             time.sleep(5)
-            p["read"] = read_page(upright, p["no"], c, hint=texts[p["no"] - 1])
+            # 915 (11 Dec 2026): the retry is asked without the OCR hint (the same question at temperature 0 gives
+            # the same broken answer), and a page that still cannot be used no longer fails the whole scan - five
+            # data-book scans of up to 141 MB failed overnight on one page each. The page is kept as an ordinary
+            # page of its document, with a check line.
+            try:
+                p["read"] = read_page(upright, p["no"], c, hint=None)
+            except Exception as e2:
+                if log:
+                    log.warning("release note page %s: not read (%s); kept as an unread page", p["no"], e2)
+                p["kind"], p["marker"], p["unread_rn"] = "other", None, repr(e2)[:120]
+                t_model += time.time() - t0
+                continue
         W, H, ws = page_words(upright, p["no"])
         p["ws"], p["H"] = ws, H
         if ws and c.get("grid_strip", True):
@@ -774,12 +785,22 @@ def read(pdf, cfg=None, log=None, name=None):
                              + ", ".join(map(str, wq)) + ": not for the Release Notes library - take them out before releasing")
                 f["review"] = "; ".join(flags)
             stem = library_name(f, f"{Path(name or pdf).stem} p{nos[0]}")
+            ur = [p["no"] for p in keep if p.get("unread_rn")]
+            if ur:
+                flags.append("check: page " + ", ".join(map(str, ur)) + " looks like a release note but the reader's answer "
+                             "could not be used: read it by eye")
+                f["review"] = "; ".join(flags)
         else:
             kinds = [p["kind"] for p in keep]
             f = {"doc_label": "No release note", "library_doc_type": None, "pages": len(keep),
                  "supporting_text": "; ".join(f"{KIND_LABEL.get(k, k)} ({kinds.count(k)})" for k in dict.fromkeys(kinds))}
             flags = ["no_release_note"]
             f["review"] = "Pages before the first release note in the scan"
+            ur = [p["no"] for p in keep if p.get("unread_rn")]
+            if ur:
+                flags.append("check: page " + ", ".join(map(str, ur)) + " looks like a release note but the reader's answer "
+                             "could not be used: read it by eye")
+                f["review"] += "; " + flags[-1]
             hold = "no_release_note"
             stem = re.sub(r"[^A-Za-z0-9 _.-]+", "_", f"No release note - {Path(name or pdf).stem} p{nos[0]}")
         f["source_pages"] = f"{nos[0]}-{nos[-1]}" if len(nos) > 1 else str(nos[0])
