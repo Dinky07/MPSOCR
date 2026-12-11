@@ -35,6 +35,7 @@ DEFAULTS = {"model": "qwen3-vl:8b-instruct", "px": 1800, "timeout": 600, "keep_a
             "ollama_url": "http://127.0.0.1:11434"}
 ID13 = re.compile(r"(?<!\d)\d{6}[ ]?\d{4}[ ]?\d{3}(?!\d)")
 JOB = re.compile(r"^\d{4,5}[A-Z]$")
+HEX = re.compile(r"[0-9A-Fa-f]{16,64}(-[pq]\d+)?")
 
 # ---- the classes: label, queue (where it is filed), the key that numbers it, its fields (name, json type, what it is)
 S, N, B, L = "string", "number", "boolean", "list"
@@ -324,7 +325,7 @@ def scrub(x):
     if isinstance(x, list):
         return [scrub(v) for v in x]
     if isinstance(x, str):
-        return ID13.sub("[id removed]", x)
+        return x if HEX.fullmatch(x) else ID13.sub("[id removed]", x)   # a file hash is not an identity number (919: 7 hashes were damaged)
     return x
 
 
