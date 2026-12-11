@@ -15,9 +15,12 @@ A welder's identity number is printed on qualification certificates, on every co
 It is never read: the prompts forbid it and every answer is scrubbed of 13-digit numbers before it is kept.
 
 v0.2 (917): two-step read with a schema per class; NCR, concession request, technical query and "not applicable"
-pages; job numbers and dates checked in code. Test against the pages read by eye
-(scans/pipeline/work/qc_eye/batch*.json):   python3 qc_reader.py --test
-Queues, sidecars and the sync come next; this file changes nothing in the pipeline.
+pages; job numbers and dates checked in code.
+v0.3 (918): no names offered in the prompt (the model listed all three MPS signatories on a welder certificate);
+a title the model's own class step agrees with is kept without a second field read; day-first dates accepted;
+certificate numbers digits only; long digit runs removed from welder documents; classify_page() for pages without a
+title; split() takes classes given by the caller. Used by qc_stage.py.
+Test against the pages read by eye (scans/pipeline/work/qc_eye/batch*.json):   python3 qc_reader.py --test
 """
 import argparse, base64, datetime, glob, json, os, re, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -110,6 +113,11 @@ CLASS = {
  "technical_query": ("Technical query", "QCRecords", "tq_number", [
     ("tq_number", S, ""), ("date", S, ""), ("tq_title", S, ""), ("customer", S, ""), ("project", S, ""), ("job_number", S, ""), ("originator", S, ""),
     ("description", S, "the query, shortened"), ("answer", S, "the answer, if on the page")]),
+ "inspection_report": ("Inspection report", "QCRecords", "report_number", [
+    ("report_number", S, ""), ("date", S, "date of the inspection or report"), ("customer", S, ""), ("project", S, ""),
+    ("company", S, "whose report it is (the customer's inspector, an inspection agency)"), ("inspector", S, "name"), ("job_number", S, ""),
+    ("order_number", S, "purchase order / contract number"), ("items_text", S, "what was inspected, in a few words"),
+    ("result", S, "the outcome in a few words: released, accepted, rejected, open punch-list items ...")]),
  "material_certificate": ("Material certificate", "QCRecords", "certificate_number", [
     ("certificate_number", S, ""), ("date", S, ""), ("company", S, "the mill or stockist"), ("material", S, "grade / specification"), ("standard", S, ""),
     ("heat_numbers", L, "heat / cast numbers"), ("order_number", S, "")]),
@@ -134,6 +142,7 @@ TITLE = [
     ("concession_request", re.compile(r"CONCESSION\s+REQUEST", re.I)),
     ("technical_query", re.compile(r"TECHNICAL\s+QUERY\s*(\(ANNEXURE|\s*$)|TQ\s*N[O0]\.?\s*:", re.I | re.M)),
     ("ndt_callout_record", re.compile(r"DAILY\s+CALL\s*OUT\s+WORK\s+RECORD", re.I)),
+    ("inspection_report", re.compile(r"QUALITY\s+SURVEILLANCE\s+FIELD\s+REPORT|INSPECTION\s*.{0,3}\s*EXPEDITING\s+REPORT", re.I)),
     ("ndt_report", re.compile(r"(MAGNETIC\s+PARTICLE|(DYE|LIQUID)\s+PENETRANT|RADIOGRAPHIC|ULTRASONIC)\s+(INSPECTION\s+|EXAMINATION\s+)?(TEST\s+)?REPORT", re.I)),
     ("subcontractor_data_book_index", re.compile(r"DATA\s*BOOK\s+(\w+\s+){0,3}INDEX", re.I)),
     ("calibration_certificate", re.compile(r"(CERTIFICATE\s+OF\s+CALIBRATION|CALIBRATION\s+CERTIFICATE)(?=.{0,3000}(SERIAL|RE.?CALIBRATION|CALIBRATED\s+BY|TRACEAB))", re.I | re.S)),
@@ -148,7 +157,7 @@ DIVIDER_ITEM = re.compile(r"ITEM\s*[-–—.:]?\s*\d{1,2}\b", re.I)
 DIVIDER_HEAD = re.compile(r"MPS\s*N[O0]\b|CONTRACT\s+N|PROJECT\s+N", re.I)
 DATA_BOOK_RELEASE = re.compile(r"DATA\s*BOOK\s+RELEASE", re.I)
 NOT_APPLICABLE = re.compile(r"^\s*(NOT\s+APPLICABLE|N\s*/\s*A)\s*$", re.I | re.M)
-STARTS = {"subcontractor_data_book_index", "welder_certificate", "index_approval", "release_note", "ndt_callout_record", "ndt_report", "calibration_certificate", "pqr", "wps",
+STARTS = {"subcontractor_data_book_index", "inspection_report", "welder_certificate", "index_approval", "release_note", "ndt_callout_record", "ndt_report", "calibration_certificate", "pqr", "wps",
           "galvanising_certificate", "qcp", "ncr", "concession_request", "technical_query", "hydro_test", "data_book_release", "divider", "not_applicable"}
 
 
@@ -177,31 +186,52 @@ def doc_number(cls, t):
     """The number that tells one document of a class from the next (certificate, report, sheet), from the text layer."""
     pats = {"welder_certificate": r"CERTIFICATE\s*N[O0]\.?\s*:?\s*([0-9]{4,6})", "welder_continuity": r"CERTIFICATE\s*:?\s*([0-9]{4,6})",
             "ndt_report": r"REPORT\s*N[O0]\.?\s*:?\s*([A-Z0-9_/-]{5,})", "calibration_certificate": r"CERT\.?\s*N[O0]\.?\s*:?\s*([A-Z]?\d{4,})",
-            "galvanising_certificate": r"CERTIFICATE\s*N[O0]\.?\s*:?\s*(\d{4,})", "ncr": r"NCR\s*NUMBER\s*:?\s*([A-Z0-9][A-Z0-9/-]{5,})"}
+            "galvanising_certificate": r"CERTIFICATE\s*N[O0]\.?\s*:?\s*(\d{4,})", "ncr": r"NCR\s*NUMBER\s*:?\s*([A-Z0-9][A-Z0-9/-]{5,})",
+            "inspection_report": r"REPORT\s*N(?:O|UMBER)\.?\s*:?\s*([A-Z0-9][A-Z0-9/-]{5,})",
+            "qcp": r"QCP\s*N(?:O|UMBER)\.?\s*:?\s*([A-Z]{2,4}\s?/\s?[A-Z0-9]{3,8}(?:\s?/\s?[A-Z0-9]{1,8}){0,3})"}
     m = re.search(pats.get(cls, r"$^"), t or "", re.I)
-    return m.group(1).upper() if m else None
+    return re.sub(r"\s", "", m.group(1)).upper() if m else None
 
 
 # ---- 2. split a scan's pages into documents
+SINGLE = {"welder_certificate", "galvanising_certificate", "ndt_callout_record", "data_book_release", "subcontractor_data_book_index"}
+SUPPORT = (None, "other", "drawing", "blank")           # a page of these kinds stays with the document before it
+
+
+def same_no(a, b):
+    """Two readings of one number: equal once the letters OCR confuses with digits (O/0, I/L/1, S/5, B/8, Z/2, G/6) are
+    read as digits. Not looser than that: 49551 and 49552 are two certificates."""
+    t = str.maketrans("OILSBZGQD", "011582600")
+    a, b = (re.sub(r"[^A-Z0-9]", "", str(x).upper()).translate(t) for x in (a, b))
+    return bool(a and b) and (a == b or (min(len(a), len(b)) >= 5 and (a in b or b in a)))
+
+
 def split(pages):
-    """pages: [{"no", "text"}] -> [{"pages": [...], "class": title class or None, "number": str or None, "section": ...}]
-    A divider is a one-page document; it names the section for what follows."""
+    """pages: [{"no", "text", optional "class" (given by the caller: the title's or the model's), optional "number"}]
+    -> [{"pages": [...], "class", "number", "section"}]. A divider is a one-page document; it names the section for
+    what follows. A page without a class of its own stays with the document before it."""
     docs, section = [], None
     for p in pages:
-        cls = title_class(p["text"])
-        num = doc_number(cls, p["text"])
+        cls = p["class"] if "class" in p else title_class(p["text"])
+        num = p.get("number") or doc_number(cls, p["text"])
         p["title_class"] = cls
         if cls == "blank":
             continue
         cur = docs[-1] if docs else None
-        new = cur is None or cur["class"] in ("divider", "not_applicable") or cls in STARTS
-        if cls == "welder_continuity" and cur and cur["class"] in ("welder_certificate", "welder_continuity") and (not num or not cur["number"] or num == cur["number"]):
+        if cur is not None and cur["class"] not in ("divider", "not_applicable") and cls in SUPPORT:
+            cur["pages"].append(p["no"])
+            continue
+        new = cur is None or cur["class"] in ("divider", "not_applicable") or cls in STARTS or cls != cur["class"]
+        if cls == "welder_continuity" and cur and cur["class"] in ("welder_certificate", "welder_continuity") and (not num or not cur["number"] or same_no(num, cur["number"])):
             new = False                              # the continuity pages belong to the certificate before them
         elif cls in STARTS and cur and cur["class"] == cls and cls not in ("divider", "release_note", "not_applicable"):
             # the same form again: a later page of the same document unless its number differs
-            same_no = num and cur["number"] and num == cur["number"]
+            same = bool(num and cur["number"]) and same_no(num, cur["number"])
+            differs = bool(num and cur["number"]) and not same
             later = re.search(r"PAGE\s*:?\s*[2-9]\s+OF\s+\d", p["text"] or "", re.I)
-            new = not (same_no or (later and not (num and cur["number"] and num != cur["number"])))
+            new = not (same or (later and not differs) or (cls not in SINGLE and not differs))
+        elif cur and cls == cur["class"] and cls not in STARTS:
+            new = bool(num and cur["number"]) and not same_no(num, cur["number"])   # same kind named by the model: one document unless the number changes
         if new:
             docs.append({"pages": [], "class": cls, "number": num, "section": section})
         docs[-1]["pages"].append(p["no"])
@@ -237,6 +267,8 @@ WHAT = """"class" - what the page is, from its title and layout (not from a word
 - hydro_test: a pressure or hydrostatic test certificate.
 - ncr: a non-conformance report (a customer's NCR form, a corrective action report, or MPS's non-conformance response).
 - concession_request: a "CONCESSION REQUEST" or deviation request.   - technical_query: a "TECHNICAL QUERY" (TQ).
+- inspection_report: a customer's or third party's inspection, surveillance or expediting report on the work
+  (e.g. "Quality Surveillance Field Report", "Inspection-Expediting Report").
 - material_certificate: a mill test certificate (chemical and mechanical tables, heat numbers).
 - drawing: an engineering drawing, isometric or workshop sheet.   - delivery_note, job_transfer, other, blank."""
 T = {S: ["string", "null"], N: ["number", "null"], B: ["boolean", "null"]}
@@ -260,7 +292,7 @@ def prompt_for(cls):
             hint = JOB_HINT
         lines.append(f"- {name}{' (list)' if typ == L else ''}{': ' + hint if hint else ''}")
     lines += ["- signed_by: one entry per party that signed or stamped the page: party (MPS, the customer's name, 3rd party ...), name, date. "
-              "Known names: Steenberg, Branco, Scholtz (MPS QC); Holt (PTS QC, external). At most 6.",
+              "Only names you can actually read on this page; never guess a name. At most 6.",
               "- summary: one line saying what the page is about (items, sizes, result).", "- legibility: good, fair or poor."]
     return "\n".join(lines)
 
@@ -308,9 +340,14 @@ def _ask(c, png_b64, system, ask, schema, num_predict):
 def _date(v, flags, name):
     if not v:
         return None
-    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", str(v))
+    m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})", str(v).strip())
+    m2 = re.match(r"^(\d{1,2})[/.\- ](\d{1,2})[/.\- ](\d{2,4})$", str(v).strip())      # day first
     try:
-        d = datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if m2:
+            y = int(m2.group(3)); y += 2000 if y < 100 else 0
+            d = datetime.date(y, int(m2.group(2)), int(m2.group(1)))
+        else:
+            d = datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
         if 1985 <= d.year <= datetime.date.today().year + 3:
             return d.isoformat()
     except Exception:
@@ -334,50 +371,104 @@ def clean(cls, f):
         f["continuity_dates"], f["date"] = ds, (ds[-1] if ds else None)
     if isinstance(f.get("job_transfers"), list):
         f["job_transfers"] = [x for x in (re.sub(r"\D", "", str(v)) for v in f["job_transfers"]) if 4 <= len(x) <= 6]
+    if cls in ("welder_certificate", "welder_continuity") and f.get("certificate_number"):
+        m = re.search(r"\d{3,6}", str(f["certificate_number"]))
+        f["certificate_number"] = m.group(0) if m else None
+    if cls in ("welder_certificate", "welder_continuity", "pqr"):          # nothing ID-like survives on a welder's document
+        f = _no_long_digits(f)
     key = CLASS.get(cls, (0, 0, None))[2]
     f["document_number"] = (f.get(key) if key else None) or f.get("document_number")
     return f, flags
 
 
-def read_first_page(pdf, page, c, text=None, title=None, rotate=0):
-    """-> {"class", "fields", "flags", "steps"}. title: the class the text layer's title gave (step A is then skipped)."""
+LONG_DIGITS = re.compile(r"(?<!\d)(?:\d[ ]?){10,}(?!\d)")
+
+
+def _no_long_digits(x):
+    if isinstance(x, dict):
+        return {k: _no_long_digits(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_no_long_digits(v) for v in x]
+    return LONG_DIGITS.sub("[number removed]", x) if isinstance(x, str) else x
+
+
+def label(cls):
+    return CLASS[cls][0] if cls in CLASS else {"release_note": "Release note", "drawing": "Drawing", "delivery_note": "Delivery note",
+                                               "job_transfer": "Job transfer", "blank": "Blank"}.get(cls, "Other")
+
+
+def queue(cls):
+    return (CLASS[cls][1] if cls in CLASS else DEFAULT_QUEUE) or None
+
+
+def _png(pdf, page, px, rotate=0):
     with tempfile.TemporaryDirectory() as tmp:
-        png = render(pdf, page, int(c["px"]), os.path.join(tmp, "p.png"), rotate)
-        b64 = base64.b64encode(open(png, "rb").read()).decode()
-    hint = ("\n\nThe page's OCR text (a hint only; letters and digits are often wrong, trust the image):\n" + ID13.sub("[id removed]", text)[:2500]) if text else ""
-    flags, steps, a, cls = [], [], {}, title if title in CLASS else None
-    for attempt in (1, 2):
-        if cls is None:
+        png = render(pdf, page, int(px), os.path.join(tmp, "p.png"), rotate)
+        return base64.b64encode(open(png, "rb").read()).decode()
+
+
+def _hint(text):
+    return ("\n\nThe page's OCR text (a hint only; letters and digits are often wrong, trust the image):\n" + ID13.sub("[id removed]", text)[:2500]) if text else ""
+
+
+def classify_page(pdf, page, c, text=None, rotate=0, b64=None):
+    """Step A alone: what is this page? -> {"class", "document_number", "date", "job_number", "company", "summary", "title"} (None on failure)."""
+    b64 = b64 or _png(pdf, page, c["px"], rotate)
+    for h in (_hint(text), ""):
+        try:
+            return _ask(c, b64, PROMPT_A, "What is this page? Return the JSON object." + h, SCHEMA_A, 700)
+        except Exception:
+            continue
+    return None
+
+
+def read_first_page(pdf, page, c, text=None, title=None, rotate=0, known=None):
+    """-> {"class", "fields", "flags", "steps"}. title: the class the text layer's title gave. known: a step A answer
+    the caller already has for this page (then step A is not asked again)."""
+    b64 = _png(pdf, page, c["px"], rotate)
+    hint, steps = _hint(text), []
+
+    def fields_of(cls):
+        for h in (hint, ""):                             # an unusable answer: once more without the OCR text
             try:
-                a = _ask(c, b64, PROMPT_A, "What is this page? Return the JSON object." + (hint if attempt == 1 else ""), SCHEMA_A, 700)
-            except Exception as e:
-                steps.append(f"A failed: {e!r}"[:160])
-                if attempt == 2:
-                    return {"class": "other", "fields": {}, "flags": ["the page could not be classed: read it by eye"], "steps": steps}
-                continue
-            cls = a.get("class")
-            steps.append(f"A: {cls}")
-        if cls not in CLASS:
-            f, fl = clean(cls, {k: a.get(k) for k in ("document_number", "date", "job_number", "company", "summary", "title")})
-            return {"class": cls, "fields": f, "flags": flags + fl, "steps": steps}
-        f = None
-        for with_hint in (True, False):                  # an unusable answer: once more without the OCR text
-            try:
-                f = _ask(c, b64, prompt_for(cls), "Read this page and return the JSON object." + (hint if with_hint else ""), schema_for(cls), 2200)
-                break
+                return _ask(c, b64, prompt_for(cls), "Read this page and return the JSON object." + h, schema_for(cls), 2200)
             except Exception as e:
                 steps.append(f"B {cls} failed: {e!r}"[:160])
+        return None
+
+    def done(cls, f, a, flags):
         if f is None:
-            f, fl = clean(cls, {k: a.get(k) for k in ("document_number", "date", "job_number", "company", "summary")})
-            return {"class": cls, "fields": f, "flags": flags + fl + [f"the {CLASS[cls][0].lower()}'s fields could not be read: read it by eye"], "steps": steps}
-        if f.pop("is_this_class", True) is False and attempt == 1:
-            steps.append(f"B: not a {cls}")
-            flags.append(f"title said {cls}, the page did not look like one")
-            cls, title = None, None
-            continue
-        f, fl = clean(cls, f)
-        return {"class": cls, "fields": f, "flags": flags + fl, "steps": steps + [f"B: {cls}"]}
-    return {"class": cls or "other", "fields": {}, "flags": flags + ["class not settled: read it by eye"], "steps": steps}
+            f, fl = clean(cls, {k: (a or {}).get(k) for k in ("document_number", "date", "job_number", "company", "summary", "title")})
+            if cls in CLASS:
+                fl.append(f"the {CLASS[cls][0].lower()}'s fields could not be read: read it by eye")
+        else:
+            f.pop("is_this_class", None)
+            f, fl = clean(cls, f)
+        return {"class": cls, "fields": f, "flags": flags + fl, "steps": steps}
+
+    a = known
+    cls = title if title in CLASS else None
+    if cls:
+        f = fields_of(cls)
+        steps.append(f"B: {cls}")
+        if f is None or f.get("is_this_class") is not False:
+            return done(cls, f, a, [])
+        a = a or classify_page(pdf, page, c, text, b64=b64)              # the page said "not this": ask what it is
+        steps.append(f"A: {(a or {}).get('class')}")
+        if not a or a.get("class") == cls:
+            return done(cls, f, a, [])                                   # the class step agrees with the title: keep the read
+        cls2 = a["class"]
+        f2 = fields_of(cls2) if cls2 in CLASS else None
+        return done(cls2, f2, a, [f"the title says {label(cls).lower()}, the page reads as {label(cls2).lower()}: check the type"])
+    a = a or classify_page(pdf, page, c, text, b64=b64)
+    if not a:
+        return {"class": "other", "fields": {}, "flags": ["the page could not be classed: read it by eye"], "steps": steps + ["A failed"]}
+    cls = a.get("class") or "other"
+    steps.append(f"A: {cls}")
+    f = fields_of(cls) if cls in CLASS else None
+    if f is not None:
+        steps.append(f"B: {cls}")
+    return done(cls, f, a, [])
 
 
 # ---- test against the pages read by eye
