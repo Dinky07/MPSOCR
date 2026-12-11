@@ -33,7 +33,7 @@ ROOT = Path("/srv/ocr/scans/pipeline")
 HOLD = ROOT / "out" / "ReleaseNotes" / "hold"
 WORK = ROOT / "work" / "qc_stage"
 SCAN = WORK / "scan"
-VERSION = "qc_stage 0.2 / qc_reader 0.3"          # 919
+VERSION = "qc_stage 0.3 / qc_reader 0.3"          # 920
 QDOC = {"QCPs": "qcp", "WeldingProcedures": "welding_procedure", "WelderQualifications": "welder_qualification",
         "CalibrationCertificates": "calibration_certificate", "QCRecords": "qc_record"}
 OTHER_LABEL = {"Release note": "release_note", "Drawing": "drawing", "Delivery note": "delivery_note", "Job transfer": "job_transfer", "Other": "other", "Blank": "blank"}
@@ -254,25 +254,162 @@ def scan(a):
         sheet(a)
 
 
+PACK = ("coating_lining_report", "material_certificate")
+
+
+def regroup(s):
+    """920, on a scan result (no model call): drawings that followed another document become a document of their own
+    (a 150-page 'QCP' was one QCP page and 149 drawings), and a run of coating / lining reports or of material
+    certificates in one section becomes one pack (a subcontractor's 85 single DFT sheets are one record for the job)."""
+    if s.get("regrouped") == 3:
+        return False
+    pc = {x["no"]: x.get("class") for x in s["page_classes"]}
+    docs = sorted(s["docs"], key=lambda d: d["pages"][0])
+    nxt, out = max([d["idx"] for d in docs] + [0]) + 1, []
+    for d in docs:
+        cut = None if d["class"] == "drawing" else next((i for i, k in enumerate(d["pages"]) if i > 0 and pc.get(k) == "drawing"), None)
+        if cut is None:
+            out.append(d)
+            continue
+        sp = d.get("source_pages") or []
+        same = len(sp) == len(d["pages"])
+        tail = {"idx": nxt, "pages": d["pages"][cut:], "source_pages": sp[cut:] if same else [], "class": "drawing", "title_class": None,
+                "fields": {"summary": f"{len(d['pages']) - cut} drawing pages that followed a {q.label(d['class']).lower()}"}, "flags": [],
+                "steps": ["920: split off"], "section": d.get("section")}
+        nxt += 1
+        d["pages"], d["source_pages"] = d["pages"][:cut], (sp[:cut] if same else sp)
+        d["flags"] = [x for x in d["flags"] if "check that it is one document" not in x]
+        out += [d, tail]
+    def pack(d):                                         # a subcontractor's instrument certificate travels with its coating reports
+        if d["class"] == "calibration_certificate" and not own_equipment(d["fields"]):
+            return "coating_lining_report"
+        return d["class"] if d["class"] in PACK else None
+
+    prev = None
+    for d in out:
+        if d.get("merged_into"):
+            continue
+        if prev and pack(d) and pack(d) == pack(prev) and d["pages"][0] <= prev["pages"][-1] + 2 and (d.get("section") or {}) == (prev.get("section") or {}):
+            pf, n = prev["fields"], d["fields"].get("document_number")
+            if prev["class"] == "calibration_certificate" and d["class"] == "coating_lining_report":
+                prev["class"] = "coating_lining_report"      # the pack is named after its reports
+                for k in ("company", "customer", "summary", "report_type", "coating_system"):
+                    if d["fields"].get(k):
+                        pf[k] = d["fields"][k]
+                pf["document_number"] = None
+            nums = pf.setdefault("report_numbers", [pf["document_number"]] if pf.get("document_number") else [])
+            if n and n not in nums:
+                nums.append(n)
+            prev["pages"] = prev["pages"] + d["pages"]
+            prev["source_pages"] = (prev.get("source_pages") or []) + (d.get("source_pages") or [])
+            prev["flags"] = list(dict.fromkeys(prev["flags"] + d["flags"]))
+            if not pf.get("job_number") and d["fields"].get("job_number"):
+                pf["job_number"] = d["fields"]["job_number"]
+            d["merged_into"] = prev["idx"]
+            continue
+        prev = d
+    for d in out:
+        if d["class"] in PACK and not d.get("merged_into"):
+            d["flags"] = [x for x in d["flags"] if "check that it is one document" not in x and "calibration certificate's fields" not in x]
+            if len(d["fields"].get("report_numbers") or []) > 1:
+                d["fields"]["document_number"] = None             # a pack: its report numbers are listed, none is "the" number
+    s["docs"], s["regrouped"] = out, 3
+    return True
+
+
+def dup_key(d):
+    """What makes two scans the same document: a welder's certificate, a welding procedure and a calibration
+    certificate are copied into every data book."""
+    f, c = d["fields"], d["class"]
+    n = re.sub(r"[^A-Z0-9]", "", str(f.get("document_number") or "").upper())
+    if c in ("welder_certificate", "welder_continuity"):
+        if f.get("certificate_number"):
+            return "welder:" + str(f["certificate_number"])
+        nm = re.sub(r"[^A-Z]", "", str(f.get("welder_name") or "").upper())
+        return f"welder:{nm}:{f.get('date') or ''}" if len(nm) >= 5 else None
+    if c in ("wps", "pqr") and n:
+        return f"{c}:{n}"
+    if c == "calibration_certificate" and n:
+        return "cal:" + n
+    return None
+
+
+def scan_date(s):
+    m = re.search(r"DOC(\d\d)(\d\d)(\d\d)-", str(s.get("source_file") or ""))
+    return f"20{m.group(3)}-{m.group(2)}-{m.group(1)}" if m else ""
+
+
+def own_equipment(f):
+    return bool(re.search(r"mining\s+pressure|\bMPS\b", " ".join(str(f.get(k) or "") for k in ("customer", "summary")), re.I))
+
+
+def goes_to(cls, f):
+    if cls == "release_note":
+        return "stays held (Release Notes)"
+    if cls == "material_certificate":
+        return "stays held (for the test certificate reader)"
+    if cls == "calibration_certificate" and not own_equipment(f):
+        return "QCRecords"                               # a subcontractor's instrument: with the job's records, not in MPS's register
+    return "QCRecords" if q.queue(cls) == "NCRs" else q.queue(cls)
+
+
 def sheet(a):
     import openpyxl
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.worksheet.datavalidation import DataValidation
     fix_hashes()
-    rows, secs, files = [], [], []
+    rows, secs, files, loaded = [], [], [], {}
+    redo = getattr(a, "redo", None)
     for p in sorted(glob.glob(str(SCAN / "*.json"))):
         s = json.load(open(p, encoding="utf-8"))
-        if s.get("sheet") and not a.all:
+        if s.get("sheet") and not a.all and s.get("sheet") != redo:
             continue
+        if s.get("applied"):
+            continue
+        regroup(s)
         files.append(p)
+        loaded[p] = s
+    # one row per document: the copies of a certificate or procedure stand behind the newest scan of it
+    groups = {}
+    for p, s in loaded.items():
         for d in s["docs"]:
+            d.pop("dup_of", None)
+            d.pop("copies", None)
+            k = None if d.get("merged_into") else dup_key(d)
+            if k:
+                groups.setdefault(k, []).append((d["class"] == "welder_certificate", scan_date(s), len(d["pages"]), p, d))
+    for k, m in groups.items():
+        m.sort(key=lambda x: x[:3], reverse=True)
+        head = m[0]
+        head[4]["copies"] = len(m)
+        for x in m[1:]:
+            x[4]["dup_of"] = f"{loaded[head[3]]['content_hash'][:16]}#{head[4]['idx']}"
+    c = None
+    for p, s in loaded.items():
+        pdf = HOLD / s["held_pdf"]
+        pcs = {x["no"]: x for x in s["page_classes"]}
+        for d in s["docs"]:
+            if d["class"] == "welder_certificate" and not d.get("dup_of") and not d.get("merged_into") and "continuity_pages_read" not in d["fields"] \
+                    and pdf.is_file() and not (WORK / "STOP").exists():
+                c = c or config()
+                fl = []
+                d["fields"].update(q.scrub(continuity(pdf, d["pages"], [pcs.get(i + 1, {}) for i in range(s["pages"])], c, fl)))
+                d["flags"] += fl
+                print(f"continuity {s['held_pdf'][:44]} cert {d['fields'].get('certificate_number')}: {d['fields'].get('continuity_date')}", flush=True)
+    for p, s in loaded.items():
+        for d in s["docs"]:
+            if d.get("merged_into") or d.get("dup_of"):
+                continue
             f = d["fields"]
             sp = d.get("source_pages") or d["pages"]
-            rows.append({"File it": "Y", "Type": q.label(d["class"]), "Number": f.get("document_number"), "Job": f.get("job_number"), "Date": f.get("date"),
+            if d["class"] == "material_certificate" and not any("test certificate reader" in x for x in d["flags"]):
+                d["flags"].append("material certificates belong to the test certificate reader: left held unless File it is set to Y")
+            rows.append({"File it": "N" if d["class"] in ("material_certificate", "drawing", "release_note") else "Y", "Copies": d.get("copies") or 1,
+                         "Report numbers": ", ".join(str(x) for x in f.get("report_numbers") or [])[:250] or None, "Type": q.label(d["class"]), "Number": f.get("document_number"), "Job": f.get("job_number"), "Date": f.get("date"),
                          "Customer": f.get("customer"), "Issued by": f.get("company"), "Person": f.get("welder_name"), "Continuity": f.get("continuity_date"),
                          "Pages": len(d["pages"]), "Scan": s["held_pdf"], "Scan pages": f"{d['pages'][0]}-{d['pages'][-1]}" if len(d["pages"]) > 1 else str(d["pages"][0]),
                          "Section": ((d.get("section") or {}).get("kind") or "").replace("_", " "), "Check": "; ".join(d["flags"]), "Summary": f.get("summary"),
-                         "Goes to": "stays held (Release Notes)" if d["class"] == "release_note" else q.queue(d["class"]), "Original file": s.get("source_file"),
+                         "Goes to": goes_to(d["class"], f), "Original file": s.get("source_file"),
                          "Original pages": f"{sp[0]}-{sp[-1]}" if len(sp) > 1 else str(sp[0]), "Key": f"{s['content_hash'][:16]}#{d['idx']}",
                          "_link": os.path.relpath(HOLD / s["held_pdf"], ROOT / "reports").replace("/", "\\")})
         for x in s["sections"]:
@@ -284,8 +421,8 @@ def sheet(a):
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Check"
-    cols = ["File it", "Type", "Number", "Job", "Date", "Customer", "Issued by", "Person", "Continuity", "Pages", "Scan", "Scan pages", "Section", "Check", "Summary",
-            "Goes to", "Original file", "Original pages", "Key"]
+    cols = ["File it", "Type", "Number", "Job", "Date", "Customer", "Issued by", "Person", "Continuity", "Pages", "Copies", "Scan", "Scan pages", "Section", "Check",
+            "Summary", "Report numbers", "Goes to", "Original file", "Original pages", "Key"]
     ws.append(cols)
     for cell in ws[1]:
         cell.font, cell.fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="1F4E78")
@@ -333,12 +470,17 @@ def sheet(a):
                  "If a row is really two documents, or two rows are one document, write that in the Check column.",
                  "'Goes to' is the queue (and SharePoint library) for the reader's type; it follows the Type you set.",
                  "Sections: each data book divider found, and whether its section has documents, is declared not applicable, or is empty.",
+                 "Copies: how many scans of the same certificate or procedure were found; the row shows the newest, the others are not filed.",
+                 "A run of coating / lining reports is one row (a pack); its report numbers are listed in 'Report numbers'.",
+                 "Material certificates, drawings and release notes start with File it = N: they stay held for their own readers.",
                  "Save and close, then tell Claude to apply it."]:
         h.append([line])
     out = ROOT / "reports" / f"QC documents check {datetime.now():%Y-%m-%d %H%M}.xlsx"
     wb.save(out)
     for p in files:
-        s = json.load(open(p, encoding="utf-8"))
+        s = loaded[p]
+        if s.get("sheet") and s["sheet"] != out.name:
+            s.setdefault("sheets_before", []).append(s["sheet"])
         s["sheet"] = out.name
         Path(p).write_text(json.dumps(s, indent=1, ensure_ascii=False), encoding="utf-8")
     from collections import Counter
@@ -405,6 +547,9 @@ def apply(a):
     for r in rows:
         h, idx = str(r["Key"]).split("#")
         by_scan.setdefault(h, []).append((int(idx), r))
+    for h, p in scans.items():                           # scans of this workbook that have no row of their own (all copies)
+        if h not in by_scan and len(h) == 16 and json.load(open(p, encoding="utf-8")).get("sheet") == Path(a.sheet).name:
+            by_scan[h] = []
     for h, rs in sorted(by_scan.items()):
         if h not in scans:
             count("scan result gone")
@@ -464,7 +609,8 @@ def apply(a):
             if cls != d["class"]:
                 edits.append({"field": "qc_class", "old": d["class"], "new": cls})
             note = str(r.get("Check") or "").strip()
-            queue = "QCRecords" if q.queue(cls) == "NCRs" else q.queue(cls)
+            queue = goes_to(cls, f)
+            queue = queue if queue in QDOC else "QCRecords"
             # one welder certificate / one procedure is filed once
             if cls in ("welder_certificate", "welder_continuity") and f.get("certificate_number"):
                 k, new, old = str(f["certificate_number"]), f.get("continuity_date") or "", widx.get(str(f["certificate_number"]))
@@ -547,6 +693,10 @@ def apply(a):
                                 count("older copy of a welder certificate taken out of the queue")
                 if cls in ("wps", "pqr") and f.get("document_number"):
                     pidx[cls + ":" + re.sub(r"[^A-Z0-9]", "", str(f["document_number"]).upper())]["file"] = f"{stem}.pdf"
+        for d in s["docs"]:                                 # what stands behind another row needs no row of its own
+            if str(d["idx"]) not in applied and (d.get("merged_into") or d.get("dup_of")):
+                applied[str(d["idx"])] = {"skipped": f"part of pack #{d['merged_into']}" if d.get("merged_into") else f"copy of {d['dup_of']}", "at": stamp}
+                count("not filed: a copy or part of a pack")
         # the held scan: gone to done/ when every document is filed or skipped as a duplicate, else it stays with a note
         left = [d for d in s["docs"] if str(d["idx"]) not in applied or "left" in applied[str(d["idx"])]]
         with open(WORK / "sections.jsonl", "a", encoding="utf-8") as fh:
@@ -583,6 +733,7 @@ if __name__ == "__main__":
     s.add_argument("--all", action="store_true")
     p = sp.add_parser("sheet")
     p.add_argument("--all", action="store_true", help="every scan, also those already on a sheet")
+    p.add_argument("--redo", help="name of a workbook to make again (its scans, regrouped) together with the scans not yet on a sheet")
     sp.add_parser("welders")
     p = sp.add_parser("apply")
     p.add_argument("--sheet", required=True)
