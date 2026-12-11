@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
 """qc_reader.py - quality documents other than release notes (Dino 10-11 Dec 2026: "make a reader for all the
 different types", "OCR queues, readers and SharePoint flags ... so that all documents in this folder are filed
-correctly").
+correctly", "populate the NCR Register ... repeatable ... data to MPSBusiness and MPSDocs").
 
 Input: the documents the release-note reader holds as "no release note" (QC scans from Chronoscan\\QCScans and the
 back-fill of ScanToFile\\Joanne): upright PDFs with a text layer. This module
   1. gives every page a class from its TITLE in the text layer (tight patterns only - loose word hits mis-classed 4 of
      the first 8 pages read by eye: an index approval names the WPS and the galvaniser in its rows),
   2. splits the scan into documents (a divider page, a title page, a new certificate or report number start one),
-  3. reads each document's first page with the vision model: class (the model settles pages no pattern knew) and the
-     header fields its SharePoint library wants.
+  3. reads each document's first page with the vision model in two short steps: A. what is it (class, number, date,
+     job) - skipped when the title already says; B. the fields of that class (its own small schema: one big schema
+     for every class ran past the answer limit on handwritten pages - test 916).
 A welder's identity number is printed on qualification certificates, on every continuity page and on MPS's PQR form.
-It is never read: the prompt forbids it and every answer is scrubbed of 13-digit numbers before it is kept.
+It is never read: the prompts forbid it and every answer is scrubbed of 13-digit numbers before it is kept.
 
-v0.1 (916): classes, split and the first-page read, with a test against the pages read by eye
+v0.2 (917): two-step read with a schema per class; NCR, concession request, technical query and "not applicable"
+pages; job numbers and dates checked in code. Test against the pages read by eye
 (scans/pipeline/work/qc_eye/batch*.json):   python3 qc_reader.py --test
 Queues, sidecars and the sync come next; this file changes nothing in the pipeline.
 """
-import argparse, base64, glob, json, os, re, subprocess, sys, tempfile, time
+import argparse, base64, datetime, glob, json, os, re, subprocess, sys, tempfile, time
 from pathlib import Path
 
 sys.path.insert(0, "/srv/ocr/pipeline")
@@ -28,40 +30,126 @@ except Exception:                                    # pragma: no cover - outsid
 
 DEFAULTS = {"model": "qwen3-vl:8b-instruct", "px": 1800, "timeout": 600, "keep_alive": "4h", "num_ctx": 49152,
             "ollama_url": "http://127.0.0.1:11434"}
-CLASSES = ["divider", "release_note", "qcp", "index_approval", "data_book_release", "wps", "pqr", "welder_certificate",
-           "welder_continuity", "ndt_report", "ndt_callout_record", "calibration_certificate", "galvanising_certificate",
-           "coating_lining_report", "subcontractor_data_book_index", "hydro_test", "ncr", "material_certificate", "drawing",
-           "delivery_note", "job_transfer", "other", "blank"]
-# where each class is filed (Dino 10 Dec): its own library where one exists, else Documents/General on MPS Quality Control
-QUEUE = {"qcp": "QCPs", "wps": "WeldingProcedures", "pqr": "WeldingProcedures", "welder_certificate": "WelderQualifications",
-         "welder_continuity": "WelderQualifications", "calibration_certificate": "CalibrationCertificates"}
-DEFAULT_QUEUE = "QCRecords"
 ID13 = re.compile(r"(?<!\d)\d{6}[ ]?\d{4}[ ]?\d{3}(?!\d)")
+JOB = re.compile(r"^\d{4,5}[A-Z]$")
+
+# ---- the classes: label, queue (where it is filed), the key that numbers it, its fields (name, json type, what it is)
+S, N, B, L = "string", "number", "boolean", "list"
+CLASS = {
+ "qcp": ("Quality control plan", "QCPs", "qcp_number", [
+    ("qcp_number", S, "the QCP number, e.g. MPS/32032E/001 or SIB/9852/30844/001"), ("revision", S, ""), ("date", S, "the QCP's date"),
+    ("qcp_type", S, "one of: Fabrication, Painting, Rubber lining, Galvanising, HDPE lining, Other"),
+    ("job_number", S, ""), ("customer", S, ""), ("project", S, ""), ("order_number", S, "customer's order number"), ("contract_number", S, ""),
+    ("equipment_description", S, ""), ("issued_by", S, "company whose plan it is"), ("approved_by", S, "customer's approver, name"),
+    ("approved_date", S, ""), ("third_party", S, "third-party inspector's company, if a column or signature names one"),
+    ("line_count", N, "number of numbered operation lines"), ("lines_signed", N, "lines whose first (manufacturer) control column carries a signature or stamp"),
+    ("all_lines_signed", B, "true only if every line is signed off")]),
+ "index_approval": ("Index approval", "QCRecords", None, [
+    ("job_number", S, ""), ("customer", S, ""), ("project", S, ""), ("order_number", S, ""), ("contract_number", S, ""),
+    ("section_count", N, "number of index rows"), ("sections", L, "the index rows' titles, in order"),
+    ("approved_by_mps", S, "name"), ("approved_by_customer", S, "name"), ("date", S, "approval date")]),
+ "data_book_release": ("Data book release", "QCRecords", None, [
+    ("job_number", S, ""), ("customer", S, ""), ("contract_number", S, ""), ("description", S, ""), ("accepted", B, "true if the acceptance block is signed"),
+    ("accepted_by", S, "name"), ("date", S, "acceptance date")]),
+ "wps": ("Welding procedure specification", "WeldingProcedures", "wps_number", [
+    ("wps_number", S, "beside 'WPS No' - not the test house's 'REF'"), ("revision", S, ""), ("date", S, ""), ("pqr_number", S, "supporting PQR"),
+    ("code", S, "e.g. ASME Section IX (2010)"), ("process", S, "e.g. GTAW, SMAW, GMAW"), ("material", S, "base metal specification"), ("p_no", S, ""),
+    ("thickness_range", S, ""), ("diameter_range", S, ""), ("positions", S, ""), ("filler", S, ""), ("company", S, "whose procedure it is"),
+    ("test_house", S, ""), ("test_house_ref", S, "the 'REF' number")]),
+ "pqr": ("Procedure qualification record", "WeldingProcedures", "pqr_number", [
+    ("pqr_number", S, "beside 'PQR No' - not the form's name (QW-483) and not the test house's 'REF'"), ("wps_number", S, ""), ("date", S, ""),
+    ("code", S, ""), ("process", S, ""), ("material", S, ""), ("p_no", S, ""), ("coupon_thickness", S, ""), ("coupon_diameter", S, ""),
+    ("position", S, ""), ("filler", S, ""), ("welder_name", S, "name only"), ("company", S, ""), ("test_house", S, ""), ("test_house_ref", S, "")]),
+ "welder_certificate": ("Welder qualification certificate", "WelderQualifications", "certificate_number", [
+    ("certificate_number", S, ""), ("welder_name", S, "name only"), ("stamp_no", S, "welder's stamp number or letter"), ("wps_number", S, ""),
+    ("code", S, ""), ("process", S, ""), ("material", S, ""), ("date", S, "the TEST date (date of test / welding), not the form's revision date"),
+    ("revision", S, ""), ("revision_date", S, "the form's revision date"), ("position", S, "test position"), ("range_thickness", S, ""),
+    ("range_diameter", S, ""), ("range_positions", S, ""), ("company", S, "employer"), ("test_house", S, "")]),
+ "welder_continuity": ("Welder continuity record", "WelderQualifications", "certificate_number", [
+    ("certificate_number", S, "the certificate the page belongs to"), ("welder_name", S, "name only"), ("wps_number", S, ""),
+    ("continuity_dates", L, "the date of EVERY signed row, YYYY-MM-DD, including any pair of signatures and dates written below the last printed box"),
+    ("rows_signed", N, "")]),
+ "ndt_report": ("NDT report", "QCRecords", "report_number", [
+    ("report_number", S, ""), ("date", S, ""), ("method", S, "MT, PT, RT or UT"), ("job_number", S, ""), ("customer", S, ""), ("contract_number", S, ""),
+    ("wps_number", S, ""), ("acceptance_criteria", S, ""), ("technician", S, "name"), ("accepted_count", N, "items accepted"),
+    ("rejected_count", N, "items rejected"), ("result", S, "Accepted, Rejected or Mixed"), ("company", S, "the NDT company")]),
+ "ndt_callout_record": ("NDT call-out record", "QCRecords", "sheet_number", [
+    ("sheet_number", S, "the sheet's own printed (often red) number"), ("date", S, ""),
+    ("job_number", S, "the MPS job, wherever it is written: on the 'Order No' line or as 'JN:' across the item rows"), ("customer", S, "the client"),
+    ("method", S, "methods ticked or written: MT, PT, RT, UT"), ("technician", S, "name"), ("items_text", S, "the item rows in a few words"), ("company", S, "")]),
+ "calibration_certificate": ("Calibration certificate", "CalibrationCertificates", "certificate_number", [
+    ("certificate_number", S, ""), ("date", S, "calibration date"), ("recalibration_date", S, ""), ("instrument", S, "what was calibrated"),
+    ("manufacturer", S, ""), ("serial_number", S, ""), ("equipment_id", S, "the owner's own ID for the instrument, if given"), ("company", S, "the laboratory"),
+    ("customer", S, ""), ("result", S, "Pass, Pass after adjustment or Fail, if stated")]),
+ "galvanising_certificate": ("Galvanising certificate", "QCRecords", "certificate_number", [
+    ("certificate_number", S, ""), ("date", S, ""),
+    ("job_number", S, "the MPS job (4 or 5 digits and a letter, e.g. 30915E), often written in by hand anywhere on the certificate"), ("order_number", S, ""),
+    ("job_transfers", L, "numbers written as J.T. or JT, digits only"), ("average_microns", N, ""), ("total_mass_kg", N, ""), ("inspector", S, "name"),
+    ("company", S, "the galvaniser")]),
+ "coating_lining_report": ("Coating / lining report", "QCRecords", "report_number", [
+    ("report_number", S, ""), ("date", S, ""), ("job_number", S, ""), ("customer", S, ""), ("company", S, "the painter or liner"),
+    ("report_type", S, "e.g. DFT readings, blast profile, spark test, hardness, inspection release"), ("coating_system", S, ""),
+    ("dft_min", N, ""), ("dft_max", N, ""), ("dft_average", N, ""), ("result", S, "Accepted or Rejected, if stated")]),
+ "subcontractor_data_book_index": ("Subcontractor data book index", "QCRecords", None, [
+    ("company", S, "the subcontractor"), ("job_number", S, "the MPS job, often handwritten beside 'MPS NO'"), ("subcontractor_job", S, ""), ("date", S, ""),
+    ("customer", S, ""), ("sections", L, "index rows")]),
+ "hydro_test": ("Pressure test certificate", "QCRecords", "certificate_number", [
+    ("certificate_number", S, ""), ("date", S, ""), ("job_number", S, ""), ("customer", S, ""), ("test_pressure", S, "with unit"), ("test_duration", S, ""),
+    ("test_medium", S, ""), ("items_text", S, "what was tested, in a few words"), ("result", S, "Passed or Failed"), ("witnessed_by", S, "name"), ("company", S, "")]),
+ "ncr": ("Non-conformance report", "NCRs", "ncr_number", [
+    ("ncr_number", S, "the NCR's own number, e.g. VUP-OPMQAS-O-NCR-0092 - not the form's document number in the footer"), ("date", S, "date raised"),
+    ("customer", S, ""), ("project", S, ""), ("company", S, "who issued the form"), ("raised_by", S, "originator's name"), ("order_number", S, ""),
+    ("job_number", S, ""), ("supplier", S, "supplier / contractor / location named"), ("description", S, "the non-conformance, as written (shortened if long)"),
+    ("category", S, "e.g. Category 2 (minor)"), ("disposition_text", S, "boxes ticked: Accept as is, Reject / Scrap, Repair / Rework, Return to sender ..."),
+    ("corrective_action", S, ""), ("target_date", S, "estimated completion date"), ("closed_date", S, "close-out date"), ("verified_by", S, "who closed it out"),
+    ("cancelled", B, "true if the page is stamped CANCELLED")]),
+ "concession_request": ("Concession request", "NCRs", "concession_number", [
+    ("concession_number", S, ""), ("date", S, ""), ("concession_title", S, ""), ("customer", S, "whose form it is"), ("project", S, "vote name / project"),
+    ("order_number", S, "vote no / order"), ("job_number", S, ""), ("originator", S, ""), ("drawing_specification", S, ""), ("revision", S, ""),
+    ("description", S, "the deviation, as written (shortened if long)"), ("client_decision", S, "Accept or Reject, only if marked"), ("signed", B, "true if any signature is on the page")]),
+ "technical_query": ("Technical query", "QCRecords", "tq_number", [
+    ("tq_number", S, ""), ("date", S, ""), ("tq_title", S, ""), ("customer", S, ""), ("project", S, ""), ("job_number", S, ""), ("originator", S, ""),
+    ("description", S, "the query, shortened"), ("answer", S, "the answer, if on the page")]),
+ "material_certificate": ("Material certificate", "QCRecords", "certificate_number", [
+    ("certificate_number", S, ""), ("date", S, ""), ("company", S, "the mill or stockist"), ("material", S, "grade / specification"), ("standard", S, ""),
+    ("heat_numbers", L, "heat / cast numbers"), ("order_number", S, "")]),
+ "divider": ("Data book divider", None, None, [
+    ("section_title", S, "the boxed title"), ("item_number", S, "the number after ITEM"), ("customer", S, ""), ("contract_number", S, ""), ("job_number", S, "after MPS NO")]),
+ "not_applicable": ("Section not applicable", None, None, [("customer", S, ""), ("contract_number", S, ""), ("date", S, "stamped date")]),
+}
+OTHER = ["release_note", "drawing", "delivery_note", "job_transfer", "other", "blank"]
+CLASSES = list(CLASS) + OTHER
+DEFAULT_QUEUE = "QCRecords"
 
 # ---- 1. page class from the title (text layer). Order matters; each pattern is a form's own title, not a word in a row.
-_T = lambda *w: r"\s+".join(w)
 TITLE = [
     ("welder_continuity", re.compile(r"SIX.?MONTHLY\s+AUTHENTICATION\s+OF\s+COMP", re.I)),
     ("welder_certificate", re.compile(r"WELDER\s+QUALIFICATION\s+TEST\s+CERTIFICATE|WELDER\s*/\s*OPERATOR\s+(PERFORMANCE\s+)?QUALIFICATION", re.I)),
     ("index_approval", re.compile(r"INDEX\s+CONTROL\s+LISTING|INDEX\s+APPROVAL", re.I)),
+    ("qcp", re.compile(r"QUALITY\s+CONTROL\s+PLAN.{0,2500}(CONTROL\s+ACTIVITY|DESCRIPTION\s+OF\s+OPERATION|ACCEPTANCE\s+(STANDARD|CRITERIA)|VERIFYING\s+DOCUMENT)|"
+                       r"(CONTROL\s+ACTIVITY|DESCRIPTION\s+OF\s+OPERATION|ACCEPTANCE\s+(STANDARD|CRITERIA)|VERIFYING\s+DOCUMENT).{0,2500}QUALITY\s+CONTROL\s+PLAN", re.I | re.S)),
     ("release_note", re.compile(r"INSPECTION\s+REPORT\s*/\s*RELEASE\s+NUMBER|^\s*RELEASE\s+NOTE\s*$", re.I | re.M)),
+    ("ncr", re.compile(r"NON.?CONFORMANCE\s+REPORT\s+\(NCR\)\s+FORM|NON.?CONFORMANCE\s+AND\s+CORRECTIVE\s+ACTION\s+REPORT|NON.?CONFORMANCE\s+RESPONSE|"
+                       r"^\s*NON.?CONFORMANCE\s+REPORT\s*$", re.I | re.M)),
+    ("concession_request", re.compile(r"CONCESSION\s+REQUEST", re.I)),
+    ("technical_query", re.compile(r"TECHNICAL\s+QUERY\s*(\(ANNEXURE|\s*$)|TQ\s*N[O0]\.?\s*:", re.I | re.M)),
     ("ndt_callout_record", re.compile(r"DAILY\s+CALL\s*OUT\s+WORK\s+RECORD", re.I)),
     ("ndt_report", re.compile(r"(MAGNETIC\s+PARTICLE|(DYE|LIQUID)\s+PENETRANT|RADIOGRAPHIC|ULTRASONIC)\s+(INSPECTION\s+|EXAMINATION\s+)?(TEST\s+)?REPORT", re.I)),
-    ("calibration_certificate", re.compile(r"CERTIFICATE\s+OF\s+CALIBRATION|CALIBRATION\s+CERTIFICATE", re.I)),
-    ("pqr", re.compile(r"PROCEDURE\s+QUALIFICATION\s+RECORD", re.I)),
-    ("wps", re.compile(r"WELDING\s+PROCEDURE\s+SPECIFICATION\s*\(WPS\)", re.I)),
+    ("subcontractor_data_book_index", re.compile(r"DATA\s*BOOK\s+(\w+\s+){0,3}INDEX", re.I)),
+    ("calibration_certificate", re.compile(r"(CERTIFICATE\s+OF\s+CALIBRATION|CALIBRATION\s+CERTIFICATE)(?=.{0,3000}(SERIAL|RE.?CALIBRATION|CALIBRATED\s+BY|TRACEAB))", re.I | re.S)),
+    ("pqr", re.compile(r"PROCEDURE\s+QUALIFICATION\s+RECORD\s*\(?\s*PQR|QW.?483", re.I)),
+    ("wps", re.compile(r"WELDING\s+PROCEDURE\s+SPECIFICATION\s*\(WPS\)|QW.?482", re.I)),
     ("galvanising_certificate", re.compile(r"GALVANI[SZ]ERS.{0,400}(RELEASE\s+CERTIFICATE|FINAL\s+INSPECTION\s+TEST\s+SHEET)|"
                                            r"(RELEASE\s+CERTIFICATE|FINAL\s+INSPECTION\s+TEST\s+SHEET).{0,400}GALVANI[SZ]", re.I | re.S)),
-    ("qcp", re.compile(r"QUALITY\s+CONTROL\s+PLAN.{0,1500}(CONTROL\s+ACTIVITY|DESCRIPTION\s+OF\s+OPERATION|ACCEPTANCE\s+STANDARD)", re.I | re.S)),
-    ("ncr", re.compile(r"NON.?CONFORMANCE\s+REPORT|CONCESSION\s+REQUEST", re.I)),
     ("hydro_test", re.compile(r"(HYDRO(STATIC)?|PRESSURE)\s+TEST\s+(CERTIFICATE|REPORT|RECORD)", re.I)),
     ("material_certificate", re.compile(r"MILL\s+TEST\s+CERTIFICATE|INSPECTION\s+CERTIFICATE\s+(EN\s*)?10204|EN\s*10204\s*[-:]?\s*3\.[12]", re.I)),
 ]
 DIVIDER_ITEM = re.compile(r"ITEM\s*[-–—.:]?\s*\d{1,2}\b", re.I)
 DIVIDER_HEAD = re.compile(r"MPS\s*N[O0]\b|CONTRACT\s+N|PROJECT\s+N", re.I)
 DATA_BOOK_RELEASE = re.compile(r"DATA\s*BOOK\s+RELEASE", re.I)
-STARTS = {"welder_certificate", "index_approval", "release_note", "ndt_callout_record", "ndt_report", "calibration_certificate",
-          "pqr", "wps", "galvanising_certificate", "qcp", "ncr", "hydro_test", "data_book_release", "divider"}
+NOT_APPLICABLE = re.compile(r"^\s*(NOT\s+APPLICABLE|N\s*/\s*A)\s*$", re.I | re.M)
+STARTS = {"subcontractor_data_book_index", "welder_certificate", "index_approval", "release_note", "ndt_callout_record", "ndt_report", "calibration_certificate", "pqr", "wps",
+          "galvanising_certificate", "qcp", "ncr", "concession_request", "technical_query", "hydro_test", "data_book_release", "divider", "not_applicable"}
 
 
 def words(t):
@@ -75,6 +163,8 @@ def title_class(t):
         return "blank"
     if DIVIDER_ITEM.search(t) and DIVIDER_HEAD.search(t) and words(t) < 90:
         return "divider"
+    if NOT_APPLICABLE.search(t) and words(t) < 70:
+        return "not_applicable"
     if DATA_BOOK_RELEASE.search(t) and words(t) < 90 and re.search(r"DOCUMENT\s+TYPE|DISCIPLINE", t, re.I):
         return "data_book_release"
     for k, rx in TITLE:
@@ -87,14 +177,14 @@ def doc_number(cls, t):
     """The number that tells one document of a class from the next (certificate, report, sheet), from the text layer."""
     pats = {"welder_certificate": r"CERTIFICATE\s*N[O0]\.?\s*:?\s*([0-9]{4,6})", "welder_continuity": r"CERTIFICATE\s*:?\s*([0-9]{4,6})",
             "ndt_report": r"REPORT\s*N[O0]\.?\s*:?\s*([A-Z0-9_/-]{5,})", "calibration_certificate": r"CERT\.?\s*N[O0]\.?\s*:?\s*([A-Z]?\d{4,})",
-            "galvanising_certificate": r"CERTIFICATE\s*N[O0]\.?\s*:?\s*(\d{4,})"}
+            "galvanising_certificate": r"CERTIFICATE\s*N[O0]\.?\s*:?\s*(\d{4,})", "ncr": r"NCR\s*NUMBER\s*:?\s*([A-Z0-9][A-Z0-9/-]{5,})"}
     m = re.search(pats.get(cls, r"$^"), t or "", re.I)
     return m.group(1).upper() if m else None
 
 
 # ---- 2. split a scan's pages into documents
 def split(pages):
-    """pages: [{"no", "text"}] -> [{"pages": [...], "class": title class or None, "number": str or None, "section": ..., }]
+    """pages: [{"no", "text"}] -> [{"pages": [...], "class": title class or None, "number": str or None, "section": ...}]
     A divider is a one-page document; it names the section for what follows."""
     docs, section = [], None
     for p in pages:
@@ -104,13 +194,14 @@ def split(pages):
         if cls == "blank":
             continue
         cur = docs[-1] if docs else None
-        new = cur is None or cur["class"] == "divider" or cls in STARTS
+        new = cur is None or cur["class"] in ("divider", "not_applicable") or cls in STARTS
         if cls == "welder_continuity" and cur and cur["class"] in ("welder_certificate", "welder_continuity") and (not num or not cur["number"] or num == cur["number"]):
             new = False                              # the continuity pages belong to the certificate before them
-        elif cls in STARTS and cur and cur["class"] == cls and cls not in ("divider", "release_note"):
-            # the same form again: a second page of the same document unless its number differs
+        elif cls in STARTS and cur and cur["class"] == cls and cls not in ("divider", "release_note", "not_applicable"):
+            # the same form again: a later page of the same document unless its number differs
             same_no = num and cur["number"] and num == cur["number"]
-            new = not (same_no or (not num and re.search(r"PAGE\s+[2-9]\s+OF\s+\d", p["text"] or "", re.I)))
+            later = re.search(r"PAGE\s*:?\s*[2-9]\s+OF\s+\d", p["text"] or "", re.I)
+            new = not (same_no or (later and not (num and cur["number"] and num != cur["number"])))
         if new:
             docs.append({"pages": [], "class": cls, "number": num, "section": section})
         docs[-1]["pages"].append(p["no"])
@@ -120,72 +211,68 @@ def split(pages):
 
 
 # ---- 3. the first page read by the vision model
-S = {"type": ["string", "null"]}
-N = {"type": ["number", "null"]}
-SCHEMA = {"type": "object", "properties": {
-    "class": {"type": "string", "enum": CLASSES}, "title": S, "document_number": S, "revision": S, "date": S, "job_number": S,
-    "customer": S, "project": S, "company": S, "order_number": S, "contract_number": S,
-    "person_name": S, "wps_number": S, "pqr_number": S, "code": S, "process": S, "material": S, "thickness_range": S,
-    "diameter_range": S, "positions": S, "test_house": S,
-    "method": S, "technician": S, "acceptance_criteria": S, "accepted_count": N, "rejected_count": N,
-    "instrument": S, "serial_number": S, "recalibration_date": S,
-    "average_microns": N, "job_transfers": {"type": "array", "items": {"type": "string"}},
-    "line_count": N, "lines_signed": N,
-    "signoff": {"type": "array", "items": {"type": "object", "properties": {"party": S, "name": S, "designation": S, "date": S,
-                                                                             "signed": {"type": ["boolean", "null"]}},
-                                           "required": ["party", "name", "designation", "date", "signed"]}},
-    "continuity_dates": {"type": "array", "items": {"type": "string"}},
-    "summary": S, "legibility": {"type": "string", "enum": ["good", "fair", "poor"]}},
-    "required": ["class", "title", "document_number", "revision", "date", "job_number", "customer", "project", "company", "order_number",
-                 "contract_number", "person_name", "wps_number", "pqr_number", "code", "process", "material", "thickness_range",
-                 "diameter_range", "positions", "test_house", "method", "technician", "acceptance_criteria", "accepted_count",
-                 "rejected_count", "instrument", "serial_number", "recalibration_date", "average_microns", "job_transfers",
-                 "line_count", "lines_signed", "signoff", "continuity_dates", "summary", "legibility"]}
-
-PROMPT = """You read one scanned page from the quality records of Mining Pressure Systems (MPS), a pipe fabricator in South Africa.
-Return ONE JSON object. Read only what is on the page; use null (or an empty list) for anything the page does not show.
-
-NEVER copy an identity number: a 13-digit number printed after "ID no", "ID No" or "I.D." beside a welder's name must not appear
-anywhere in your answer.
-
-"class" - what the page is, from its title and layout (not from a word in a table row):
-- divider: an MPS data book divider: logo, a boxed section title, "ITEM - n.", customer, contract number, "MPS NO:". Put the section title in "title".
+NO_ID = ('NEVER copy an identity number: a 13-digit number printed after "ID no", "ID No" or "I.D." beside a person\'s name must not appear '
+         "anywhere in your answer.")
+HEAD = ("You read one scanned page from the quality records of Mining Pressure Systems (MPS), a pipe fabricator in South Africa. "
+        "Return ONE JSON object. Read only what is on the page; use null (or an empty list) for anything the page does not show. "
+        "Dates are YYYY-MM-DD (South African dates are day first: 04/02/2026 is 2026-02-04). " + NO_ID)
+JOB_HINT = ('job_number is the MPS job: 4 or 5 digits and a letter, such as 32032E or 8831E, written without spaces. It may be labelled "MPS NO", '
+            '"MPS PROJECT NUMBER", "JOB NO", "JN:", or stand under "Order No", "Contract No" or "QCP Number". null if the page has none.')
+WHAT = """"class" - what the page is, from its title and layout (not from a word in a table row):
+- divider: an MPS data book divider: logo, a boxed section title, "ITEM - n.", customer, contract number, "MPS NO:".
+- not_applicable: an MPS page that says only "NOT APPLICABLE" (or N/A) above the customer and contract box.
 - release_note: MPS "RELEASE NOTE" with "INSPECTION REPORT / RELEASE NUMBER NO".
-- qcp: "QUALITY CONTROL PLAN": a table of numbered operations with control columns holding codes such as H, W, R, V, A and SIGN / DATE cells.
-  Also a subcontractor's or mill's quality plan / inspection and test plan (ITP).
+- qcp: "QUALITY CONTROL PLAN": a table of numbered operations with control columns holding codes such as H, W, R, V, A and SIGN / DATE cells;
+  also a subcontractor's or mill's quality plan / inspection and test plan (ITP).
 - index_approval: "INDEX CONTROL LISTING" and "INDEX APPROVAL": a short numbered list of the data book's sections with tick columns.
 - data_book_release: a page titled "DATA BOOK RELEASE" with project details and a sign-off block.
 - wps: "WELDING PROCEDURE SPECIFICATION (WPS)".   - pqr: "PROCEDURE QUALIFICATION RECORD (PQR)".
-- welder_certificate: "Welder Qualification Test Certificate" (welder / operator, WPS, test results, qualification range).
-- welder_continuity: "SIX-MONTHLY AUTHENTICATION OF COMPLIANCE": rows of signature, position and date pairs.
+- welder_certificate: "Welder Qualification Test Certificate".   - welder_continuity: "SIX-MONTHLY AUTHENTICATION OF COMPLIANCE".
 - ndt_report: a typed NDT report (magnetic particle, dye penetrant, radiographic, ultrasonic) with a report number and a result per item.
-- ndt_callout_record: DEKRA "DAILY CALL OUT WORK RECORD SHEET", mostly handwritten: the technician's record of a visit.
+- ndt_callout_record: DEKRA "DAILY CALL OUT WORK RECORD SHEET", mostly handwritten.
 - calibration_certificate: "CERTIFICATE OF CALIBRATION" for a measuring instrument.
-- galvanising_certificate: a galvaniser's "RELEASE CERTIFICATE" or "FINAL INSPECTION TEST SHEET" (Galferro, Armco).
-- coating_lining_report: a painter's or rubber liner's report (DFT readings, blast profile, spark test, hardness, weather conditions, inspection release).
+- galvanising_certificate: a galvaniser's "RELEASE CERTIFICATE" or "FINAL INSPECTION TEST SHEET".
+- coating_lining_report: a painter's or rubber liner's report (DFT readings, blast profile, spark test, hardness, inspection release).
 - subcontractor_data_book_index: the cover / index page of a subcontractor's own data pack (e.g. Polymer Liners "DATA BOOK PAINT INDEX").
-- hydro_test: a pressure or hydrostatic test certificate or record.   - ncr: a non-conformance report or concession.
+- hydro_test: a pressure or hydrostatic test certificate.
+- ncr: a non-conformance report (a customer's NCR form, a corrective action report, or MPS's non-conformance response).
+- concession_request: a "CONCESSION REQUEST" or deviation request.   - technical_query: a "TECHNICAL QUERY" (TQ).
 - material_certificate: a mill test certificate (chemical and mechanical tables, heat numbers).
-- drawing: an engineering drawing, isometric or workshop sheet.   - delivery_note, job_transfer, other, blank.
+- drawing: an engineering drawing, isometric or workshop sheet.   - delivery_note, job_transfer, other, blank."""
+T = {S: ["string", "null"], N: ["number", "null"], B: ["boolean", "null"]}
 
-Fields (strings exactly as printed unless said otherwise):
-- document_number: the document's own number: QCP number, certificate number, report number, call-out sheet number (the red number),
-  WPS number, PQR number, release number. Not a reference of the test house ("REF").
-- date: the document's date as YYYY-MM-DD (South African dates are day first: 04/02/2026 is 2026-02-04). recalibration_date likewise.
-- job_number: the MPS job: 4 or 5 digits and a letter, such as 32032E or 8831E. It may be labelled "MPS NO", "MPS PROJECT NUMBER",
-  "JOB NO", "JN:", or stand under "Order No", "Contract No" or "QCP Number". Write it without spaces. null if none.
-- customer, project, order_number, contract_number: as labelled. company: who issued the document (MPS, DEKRA, Galferro, Polymer Liners,
-  Midlands Metrology, Mines & Industrial Inspection Services ...).
-- person_name: the welder on a welder certificate, continuity page or PQR (name only).
-- wps_number, pqr_number, code (e.g. ASME Section IX (2010)), process (GTAW, GMAW/SMAW ...), material, thickness_range, diameter_range,
-  positions, test_house: welding documents.
-- method (MT, PT, RT, UT), technician, acceptance_criteria, accepted_count, rejected_count (items accepted / rejected): NDT.
-- instrument, serial_number: calibration. average_microns, job_transfers (numbers written as "J.T. 78855"): galvanising.
-- line_count: numbered lines of a QCP or index. lines_signed: how many of them carry a signature or stamp in the first (MPS) control column.
-- signoff: one entry per party in the sign-off block that has a name, signature or date: party (MPS, customer's name, 3rd party ...),
-  name, designation, date (YYYY-MM-DD), signed. Known names: Steenberg, Branco, Scholtz (MPS QC); Holt (PTS QC, external).
-- continuity_dates: on a welder_continuity page every signed row's date, YYYY-MM-DD, oldest first, including a pair written below the last box.
-- summary: one line saying what the page is about (items, sizes, result)."""
+
+def schema_for(cls):
+    props = {"is_this_class": {"type": "boolean"}}
+    for name, typ, _ in CLASS[cls][3]:
+        props[name] = {"type": "array", "items": {"type": "string"}, "maxItems": 24} if typ == L else {"type": T[typ]}
+    props.update({"signed_by": {"type": "array", "maxItems": 6, "items": {"type": "object", "properties": {
+        "party": {"type": ["string", "null"]}, "name": {"type": ["string", "null"]}, "date": {"type": ["string", "null"]}}, "required": ["party", "name", "date"]}},
+        "summary": {"type": ["string", "null"]}, "legibility": {"type": "string", "enum": ["good", "fair", "poor"]}})
+    return {"type": "object", "properties": props, "required": list(props)}
+
+
+def prompt_for(cls):
+    label, _, _, fields = CLASS[cls]
+    lines = [HEAD, "", f'The page should be a {label} ("{cls}"). Set is_this_class to false if the image clearly shows something else.', "", "Fields:"]
+    for name, typ, hint in fields:
+        if name == "job_number" and not hint:
+            hint = JOB_HINT
+        lines.append(f"- {name}{' (list)' if typ == L else ''}{': ' + hint if hint else ''}")
+    lines += ["- signed_by: one entry per party that signed or stamped the page: party (MPS, the customer's name, 3rd party ...), name, date. "
+              "Known names: Steenberg, Branco, Scholtz (MPS QC); Holt (PTS QC, external). At most 6.",
+              "- summary: one line saying what the page is about (items, sizes, result).", "- legibility: good, fair or poor."]
+    return "\n".join(lines)
+
+
+SCHEMA_A = {"type": "object", "properties": {"class": {"type": "string", "enum": CLASSES}, "title": {"type": ["string", "null"]},
+                                             "document_number": {"type": ["string", "null"]}, "date": {"type": ["string", "null"]},
+                                             "job_number": {"type": ["string", "null"]}, "company": {"type": ["string", "null"]},
+                                             "summary": {"type": ["string", "null"]}},
+            "required": ["class", "title", "document_number", "date", "job_number", "company", "summary"]}
+PROMPT_A = HEAD + "\n\n" + WHAT + ("\n\nOther fields: title (the page's printed title), document_number (the document's own number: certificate, report, sheet, QCP, "
+                                 "WPS, PQR, NCR number - not a test house's 'REF'), date (the document's date), " + JOB_HINT +
+                                 " company (who issued it), summary (one line).")
 
 
 def render(pdf, page, px, out_png, rotate=0):
@@ -209,21 +296,88 @@ def scrub(x):
     return x
 
 
-def read_first_page(pdf, page, c, text=None, title=None, rotate=0):
-    with tempfile.TemporaryDirectory() as tmp:
-        png = render(pdf, page, int(c["px"]), os.path.join(tmp, "p.png"), rotate)
-        ask = "Read this page and return the JSON object described."
-        if title:
-            ask += f'\nIts title in the OCR text says it is a "{title}" page; say otherwise only if the image clearly shows another class.'
-        if text:
-            ask += "\n\nThe page's OCR text (a hint only; letters and digits are often wrong, trust the image):\n" + ID13.sub("[id removed]", text)[:3000]
-        body = {"model": c["model"], "stream": False, "keep_alive": c["keep_alive"], "format": SCHEMA,
-                "options": {"temperature": 0, "num_ctx": int(c["num_ctx"]), "num_predict": 3000},
-                "messages": [{"role": "system", "content": PROMPT},
-                             {"role": "user", "content": ask, "images": [base64.b64encode(open(png, "rb").read()).decode()]}]}
-        raw = model_call.chat_content(c["ollama_url"], body, int(c["timeout"]))
+def _ask(c, png_b64, system, ask, schema, num_predict):
+    body = {"model": c["model"], "stream": False, "keep_alive": c["keep_alive"], "format": schema,
+            "options": {"temperature": 0, "num_ctx": int(c["num_ctx"]), "num_predict": num_predict},
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": ask, "images": [png_b64]}]}
+    raw = model_call.chat_content(c["ollama_url"], body, int(c["timeout"]))
     m = re.search(r"\{.*\}", raw, re.S)
     return scrub(json.loads(m.group(0) if m else raw))
+
+
+def _date(v, flags, name):
+    if not v:
+        return None
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", str(v))
+    try:
+        d = datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if 1985 <= d.year <= datetime.date.today().year + 3:
+            return d.isoformat()
+    except Exception:
+        pass
+    flags.append(f"{name} read as {v!r}: not a usable date")
+    return None
+
+
+def clean(cls, f):
+    """Checks in code what the model may get wrong: the job's shape, dates, the last continuity date."""
+    flags = []
+    j = re.sub(r"[\s./-]", "", str(f.get("job_number") or "")).upper()
+    if f.get("job_number") and not JOB.match(j):
+        flags.append(f"job read as {f['job_number']!r}: not an MPS job number")
+        j = ""
+    f["job_number"] = j or None
+    for k in [k for k in f if k == "date" or k.endswith("_date")]:
+        f[k] = _date(f[k], flags, k)
+    if cls == "welder_continuity":
+        ds = sorted({d for d in (_date(x, [], "") for x in f.get("continuity_dates") or []) if d})
+        f["continuity_dates"], f["date"] = ds, (ds[-1] if ds else None)
+    if isinstance(f.get("job_transfers"), list):
+        f["job_transfers"] = [x for x in (re.sub(r"\D", "", str(v)) for v in f["job_transfers"]) if 4 <= len(x) <= 6]
+    key = CLASS.get(cls, (0, 0, None))[2]
+    f["document_number"] = (f.get(key) if key else None) or f.get("document_number")
+    return f, flags
+
+
+def read_first_page(pdf, page, c, text=None, title=None, rotate=0):
+    """-> {"class", "fields", "flags", "steps"}. title: the class the text layer's title gave (step A is then skipped)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        png = render(pdf, page, int(c["px"]), os.path.join(tmp, "p.png"), rotate)
+        b64 = base64.b64encode(open(png, "rb").read()).decode()
+    hint = ("\n\nThe page's OCR text (a hint only; letters and digits are often wrong, trust the image):\n" + ID13.sub("[id removed]", text)[:2500]) if text else ""
+    flags, steps, a, cls = [], [], {}, title if title in CLASS else None
+    for attempt in (1, 2):
+        if cls is None:
+            try:
+                a = _ask(c, b64, PROMPT_A, "What is this page? Return the JSON object." + (hint if attempt == 1 else ""), SCHEMA_A, 700)
+            except Exception as e:
+                steps.append(f"A failed: {e!r}"[:160])
+                if attempt == 2:
+                    return {"class": "other", "fields": {}, "flags": ["the page could not be classed: read it by eye"], "steps": steps}
+                continue
+            cls = a.get("class")
+            steps.append(f"A: {cls}")
+        if cls not in CLASS:
+            f, fl = clean(cls, {k: a.get(k) for k in ("document_number", "date", "job_number", "company", "summary", "title")})
+            return {"class": cls, "fields": f, "flags": flags + fl, "steps": steps}
+        f = None
+        for with_hint in (True, False):                  # an unusable answer: once more without the OCR text
+            try:
+                f = _ask(c, b64, prompt_for(cls), "Read this page and return the JSON object." + (hint if with_hint else ""), schema_for(cls), 2200)
+                break
+            except Exception as e:
+                steps.append(f"B {cls} failed: {e!r}"[:160])
+        if f is None:
+            f, fl = clean(cls, {k: a.get(k) for k in ("document_number", "date", "job_number", "company", "summary")})
+            return {"class": cls, "fields": f, "flags": flags + fl + [f"the {CLASS[cls][0].lower()}'s fields could not be read: read it by eye"], "steps": steps}
+        if f.pop("is_this_class", True) is False and attempt == 1:
+            steps.append(f"B: not a {cls}")
+            flags.append(f"title said {cls}, the page did not look like one")
+            cls, title = None, None
+            continue
+        f, fl = clean(cls, f)
+        return {"class": cls, "fields": f, "flags": flags + fl, "steps": steps + [f"B: {cls}"]}
+    return {"class": cls or "other", "fields": {}, "flags": flags + ["class not settled: read it by eye"], "steps": steps}
 
 
 # ---- test against the pages read by eye
@@ -241,7 +395,8 @@ def test(args):
         ans += json.load(open(f, encoding="utf-8"))
     key = {"release_note": "release_number", "qcp": "qcp_number", "welder_certificate": "certificate_number", "welder_continuity": "certificate_number",
            "ndt_callout_record": "sheet_number", "ndt_report": "report_number", "calibration_certificate": "certificate_number",
-           "pqr": "pqr_number", "wps": "wps_number", "galvanising_certificate": "certificate_number"}
+           "pqr": "pqr_number", "wps": "wps_number", "galvanising_certificate": "certificate_number", "ncr": "ncr_number",
+           "concession_request": "concession_number", "technical_query": "tq_number"}
     rows, t0 = [], time.time()
     for a in ans:
         pdf, page, rot = src / a["file"], a["pages"][0], int(a.get("rotate") or 0)
@@ -253,28 +408,24 @@ def test(args):
         try:
             r = read_first_page(pdf, page, c, text=text, title=tc if tc not in (None, "blank") else None, rotate=rot)
         except Exception as e:
-            r = {"class": "ERROR", "error": repr(e)[:200]}
+            r = {"class": "ERROR", "fields": {}, "flags": [repr(e)[:200]], "steps": []}
         secs = round(time.time() - t1, 1)
-        f = a["fields"]
+        f, g = a["fields"], r["fields"]
         want = {"class": a["class"], "number": f.get(key.get(a["class"], "")), "job": f.get("job_number"),
-                "date": f.get("date") or f.get("calibration_date") or f.get("accepted_date") or f.get("continuity_date") or f.get("test_date")}
-        got = {"class": r.get("class"), "number": r.get("document_number"), "job": r.get("job_number"), "date": r.get("date")}
-        if a["class"] == "welder_continuity":
-            got["date"] = (r.get("continuity_dates") or [None])[-1]
-        if a["class"] == "pqr" and not want["number"]:
-            want["number"] = f.get("pqr_number")
+                "date": f.get("test_date") or f.get("continuity_date") or f.get("calibration_date") or f.get("accepted_date") or f.get("date")}
+        got = {"class": r["class"], "number": g.get("document_number"), "job": g.get("job_number"), "date": g.get("date")}
         ok = {k: (_norm(want[k]) == _norm(got[k]) if want[k] else None) for k in want}
         rows.append({"file": a["file"], "page": page, "title_class": tc, "secs": secs, "want": want, "got": got, "ok": ok, "answer": r})
-        print(f"{a['file'][:34]:34s} p{page} | title {str(tc):22s} | model {str(got['class']):24s} | want {want['class']:24s} | "
-              f"class {'ok' if ok['class'] else 'NO'} | number {got['number']!s:18.18s} {'' if ok['number'] is None else ('ok' if ok['number'] else 'NO want ' + str(want['number']))} | "
-              f"job {got['job']!s:8.8s} {'' if ok['job'] is None else ('ok' if ok['job'] else 'NO want ' + str(want['job']))} | "
-              f"date {got['date']!s:10.10s} {'' if ok['date'] is None else ('ok' if ok['date'] else 'NO want ' + str(want['date']))} | {secs}s", flush=True)
+        m = lambda k: "" if ok[k] is None else ("ok" if ok[k] else "NO want " + str(want[k]))
+        print(f"{a['file'][:30]:30s} p{page} | title {str(tc):22s} | model {str(got['class']):22s} {'ok' if ok['class'] else 'NO want ' + want['class']} | "
+              f"number {got['number']!s:.22s} {m('number')} | job {got['job']!s:.8s} {m('job')} | date {got['date']!s:.10s} {m('date')} | "
+              f"{secs}s | {'; '.join(r['steps'])} {('| ' + '; '.join(r['flags'])) if r['flags'] else ''}", flush=True)
     json.dump(rows, open(out / "results.json", "w", encoding="utf-8"), indent=1, ensure_ascii=False)
     n = len(rows)
-    tot = lambda k: (sum(1 for r in rows if r["ok"][k]), sum(1 for r in rows if r["ok"][k] is not None))
+    tot = lambda k: f"{sum(1 for r in rows if r['ok'][k])}/{sum(1 for r in rows if r['ok'][k] is not None)}"
     print(f"\n{n} pages in {time.time() - t0:.0f}s | title rule right {sum(1 for r in rows if r['title_class'] == r['want']['class'])}/{n}, "
           f"wrong {sum(1 for r in rows if r['title_class'] not in (None, r['want']['class']))}, undecided {sum(1 for r in rows if r['title_class'] is None)}"
-          f" | model: class {tot('class')[0]}/{tot('class')[1]}, number {tot('number')[0]}/{tot('number')[1]}, job {tot('job')[0]}/{tot('job')[1]}, date {tot('date')[0]}/{tot('date')[1]}")
+          f" | model: class {tot('class')}, number {tot('number')}, job {tot('job')}, date {tot('date')}")
     ids = sum(1 for r in rows if ID13.search(json.dumps(r["answer"])))
     print(f"answers holding a 13-digit number after the scrub: {ids} | results: {out / 'results.json'}")
 
